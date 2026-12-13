@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HedgehogWSI Contributors <hedgehogwsi@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH 3/3] macos: Add opt-in interactive QoS hint for SDL threads
+
+Let the calling thread select user-interactive QoS for HIGH and
+TIME_CRITICAL and return to default QoS for NORMAL and LOW.
+
+Keep SCHED_OTHER and bypass numerical priority changes on the QoS
+path. Darwin can reject QoS requests with EPERM after a scheduler
+change. Preserve the existing path for explicit rr or fifo policies
+and for current when the thread already uses a fixed policy.
+Capture errno immediately if the QoS request fails.
+---
+ include/SDL3/SDL_hints.h           |   23 +++++++++++++++++++++++
+ src/thread/pthread/SDL_systhread.c |   27 +++++++++++++++++++++++++++
+ 2 files changed, 50 insertions(+)
+
+diff --git a/include/SDL3/SDL_hints.h b/include/SDL3/SDL_hints.h
+index e64420683a..9a38f55ccc 100644
+--- a/include/SDL3/SDL_hints.h
++++ b/include/SDL3/SDL_hints.h
+@@ -2907,6 +2907,29 @@ extern "C" {
+  */
+ #define SDL_HINT_MAC_SCROLL_MOMENTUM "SDL_MAC_SCROLL_MOMENTUM"
+ 
++/**
++ * A variable controlling whether SDL_SetCurrentThreadPriority() uses
++ * quality of service (QoS) classes on Apple platforms.
++ *
++ * The variable can be set to the following values:
++ *
++ * - "0": Use the standard thread priority mapping. (default)
++ * - "1": Request user-interactive QoS for SDL_THREAD_PRIORITY_HIGH and
++ *   SDL_THREAD_PRIORITY_TIME_CRITICAL, and default QoS for
++ *   SDL_THREAD_PRIORITY_NORMAL and SDL_THREAD_PRIORITY_LOW.
++ *
++ * This uses the normal scheduling policy even when
++ * SDL_HINT_THREAD_FORCE_REALTIME_TIME_CRITICAL is enabled. Explicit "rr"
++ * and "fifo" values of SDL_HINT_THREAD_PRIORITY_POLICY take precedence.
++ * With "current", SDL uses QoS only if the policy is already SCHED_OTHER.
++ *
++ * Set this hint before the first call to SDL_SetCurrentThreadPriority().
++ * Changing scheduling parameters can permanently disable QoS for a thread.
++ *
++ * \since This hint is available since SDL 3.6.0.
++ */
++#define SDL_HINT_MAC_THREAD_QOS_INTERACTIVE "SDL_MAC_THREAD_QOS_INTERACTIVE"
++
+ /**
+  * A variable controlling whether the GCMouse API will be used on macOS.
+  *
+diff --git a/src/thread/pthread/SDL_systhread.c b/src/thread/pthread/SDL_systhread.c
+index 26bbffbd77..a42e1168bd 100644
+--- a/src/thread/pthread/SDL_systhread.c
++++ b/src/thread/pthread/SDL_systhread.c
+@@ -21,6 +21,10 @@
+ #include "SDL_internal.h"
+ 
+ #include <pthread.h>
++
++#ifdef SDL_PLATFORM_APPLE
++#include <pthread/qos.h>
++#endif
+ 
+ #ifdef HAVE_PTHREAD_NP_H
+ #include <pthread_np.h>
+@@ -216,6 +220,29 @@ bool SDL_SYS_SetThreadPriority(SDL_ThreadPriority priority)
+     if (pthread_getschedparam(thread, &policy, &sched) != 0) {
+         return SDL_SetError("pthread_getschedparam() failed");
+     }
++
++#ifdef SDL_PLATFORM_APPLE
++    // Explicit fixed-priority policies use the existing scheduler path.
++    if (SDL_GetHintBoolean(SDL_HINT_MAC_THREAD_QOS_INTERACTIVE, false) &&
++        !(policyhint && SDL_strcmp(policyhint, "current") == 0 && policy != SCHED_OTHER) &&
++        (!policyhint || (SDL_strcmp(policyhint, "rr") != 0 && SDL_strcmp(policyhint, "fifo") != 0))) {
++        const bool interactive = (priority == SDL_THREAD_PRIORITY_HIGH || priority == SDL_THREAD_PRIORITY_TIME_CRITICAL);
++
++        // Changing scheduling parameters can permanently opt a thread out
++        // of QoS. Leave SCHED_OTHER threads alone, including on demotion.
++        if (policy != SCHED_OTHER) {
++            sched.sched_priority = (sched_get_priority_min(SCHED_OTHER) + sched_get_priority_max(SCHED_OTHER)) / 2;
++            if (pthread_setschedparam(thread, SCHED_OTHER, &sched) != 0) {
++                return SDL_SetError("Couldn't restore SCHED_OTHER for thread QoS");
++            }
++        }
++        if (pthread_set_qos_class_self_np(interactive ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_DEFAULT, 0) != 0) {
++            const int err = errno;
++            return SDL_SetError("pthread_set_qos_class_self_np() failed: %d (%s)", err, strerror(err));
++        }
++        return true;
++    }
++#endif
+ 
+     /* Higher priority levels may require changing the pthread scheduler policy
+      * for the thread.  SDL will make such changes by default but there is

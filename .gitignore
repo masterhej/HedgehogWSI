@@ -1,0 +1,15 @@
+# Build outputs & local caches
+build/
+out/
+.cache/
+.agy-router/
+*.o
+*.obj
+*.a
+*.dylib
+*.so
+*.dSYM/
+compile_commands.json
+.DS_Store
+__pycache__/
+*.pyc

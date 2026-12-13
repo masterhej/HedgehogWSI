@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HedgehogWSI contributors <contributors@hedgehogwsi.invalid>
+Date: Sat, 12 Dec 2026 12:01:00 -0800
+Subject: [PATCH 1/2] Preserve zero presentedTime for dropped drawables
+
+A callback without a display timestamp is not a display sample. Keep
+the outstanding count and image signalers balanced, but skip the
+GOOGLE_display_timing entry and frame interval for such callbacks.
+
+Continue to advance KHR present IDs at command buffer completion, even
+if Metal never delivers the presented handler. Check for detachment
+while the completion handler still holds its image reference.
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKImage.mm              |  18 +++++++++---------
+ MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm          |   2 +-
+ 2 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+index 2b394922d183..5666fb429bd7 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKImage.mm
+@@ -1686,8 +1686,11 @@
+ 		signal(fence);
+ 		if (fence) { fence->release(); }
+ 		[mtlDrwbl release];
++		{
++			lock_guard<mutex> lock(_detachmentLock);
++			if (_swapchain) { _swapchain->notifyPresentComplete(presentInfo); }
++		}
+ 		release();
+-		if (_swapchain) { _swapchain->notifyPresentComplete(presentInfo); }
+ 	}];
+ 
+ 	signal(signaler.semaphore, signaler.semaphoreSignalToken, mtlCmdBuff);
+@@ -1722,14 +1725,17 @@
+ 													   MVKImagePresentInfo presentInfo,
+ 													   MVKSwapchainSignaler signaler) {
+ 	beginPresentation(presentInfo);
++	if ( !mtlDrawable ) {
++		endPresentation(presentInfo, signaler);
++		return;
++	}
+ 
+ #if !MVK_OS_SIMULATOR
+ 	[mtlDrawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
+ 		endPresentation(presentInfo, signaler, mtlDrwbl.presentedTime * 1.0e9);
+ 	}];
+ #else
+-	// If MTLDrawable.presentedTime/addPresentedHandler isn't supported,
+-	// treat it as if the present happened when requested.
++	// Complete without a timing sample when Metal can't report one.
+ 	endPresentation(presentInfo, signaler);
+ #endif
+ }
+@@ -1745,12 +1751,6 @@
+ void MVKPresentableSwapchainImage::endPresentation(const MVKImagePresentInfo& presentInfo,
+ 												   const MVKSwapchainSignaler& signaler,
+ 												   uint64_t actualPresentTime) {
+-
+-	// If the presentation time is not available, use the current nanosecond runtime clock,
+-	// which should be reasonably accurate (sub-ms) to the presentation time. The presentation
+-	// time will not be available if the presentation did not actually happen, such as when
+-	// running headless, or on a test harness that is not attached to the windowing system.
+-	if (actualPresentTime == 0) { actualPresentTime = mvkGetRuntimeNanoseconds(); }
+ 
+ 	{	// Scope to avoid deadlock if release() is run within detachment lock
+ 		// If I have become detached from the swapchain, it means the swapchain, and possibly the
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
+index 4c9086696219..96a388a58ee2 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
+@@ -258,7 +258,7 @@
+ 
+ void MVKSwapchain::endPresentation(const MVKImagePresentInfo& presentInfo, uint64_t beginPresentTime, uint64_t actualPresentTime) {
+ 	_unpresentedImageCount--;
+-
++	if ( !actualPresentTime ) { return; }	// Metal reports presentedTime == 0.0 for dropped frames.
+ 	std::lock_guard<std::mutex> lock(_presentHistoryLock);
+ 
+ 	markFrameInterval();
+-- 
+2.56.1
+

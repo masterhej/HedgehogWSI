@@ -1,0 +1,6 @@
+_hwsi_layer_NegotiateLoaderLayerInterfaceVersion
+_hwsi_layer_GetInstanceProcAddr
+_hwsi_layer_GetDeviceProcAddr
+_vkNegotiateLoaderLayerInterfaceVersion
+_vkGetInstanceProcAddr
+_vkGetDeviceProcAddr

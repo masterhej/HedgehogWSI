@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HedgehogWSI Contributors <hedgehogwsi@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH 2/3] cocoa: Support CGEvent unaccelerated relative deltas
+
+Allow relative input to read integer mouse deltas from the CGEvent
+backing the current NSEvent. No event tap is needed. Keep GCMouse
+precedence, system scaling, warp compensation and the NSEvent fallback.
+
+Cache the hint atomically for the lifetime of the Cocoa video driver
+so each mouse movement avoids locking the hints table.
+---
+ include/SDL3/SDL_hints.h         |   18 ++++++++++++++++++
+ src/video/cocoa/SDL_cocoamouse.h |    1 +
+ src/video/cocoa/SDL_cocoamouse.m |   17 +++++++++++++++++
+ src/video/cocoa/SDL_cocoavideo.m |    2 ++
+ 4 files changed, 38 insertions(+)
+
+diff --git a/include/SDL3/SDL_hints.h b/include/SDL3/SDL_hints.h
+index 74026d4932..e64420683a 100644
+--- a/include/SDL3/SDL_hints.h
++++ b/include/SDL3/SDL_hints.h
+@@ -2874,6 +2874,24 @@ extern "C" {
+  */
+ #define SDL_HINT_MAC_OPTION_AS_ALT "SDL_MAC_OPTION_AS_ALT"
+ 
++/**
++ * A variable controlling the source of relative Cocoa mouse deltas on macOS.
++ *
++ * The variable can be set to the following values:
++ *
++ * - "0": Use the floating-point NSEvent deltas. (default)
++ * - "1": Use integer CGEvent deltas when available.
++ *
++ * SDL uses the event already delivered to the application. This setting
++ * has no effect when SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE is enabled or
++ * when GCMouse is providing relative motion (see SDL_HINT_MAC_USE_GCMOUSE).
++ *
++ * This hint can be set anytime.
++ *
++ * \since This hint is available since SDL 3.6.0.
++ */
++#define SDL_HINT_MAC_RELATIVE_MOUSE_CGEVENT_DELTAS "SDL_MAC_RELATIVE_MOUSE_CGEVENT_DELTAS"
++
+ /**
+  * A variable controlling whether SDL_EVENT_MOUSE_WHEEL event values will have
+  * momentum on macOS.
+diff --git a/src/video/cocoa/SDL_cocoamouse.h b/src/video/cocoa/SDL_cocoamouse.h
+index c3174f55e4..2ce4424c38 100644
+--- a/src/video/cocoa/SDL_cocoamouse.h
++++ b/src/video/cocoa/SDL_cocoamouse.h
+@@ -27,6 +27,7 @@
+ 
+ extern bool Cocoa_InitMouse(SDL_VideoDevice *_this);
+ extern NSWindow *Cocoa_GetMouseFocus(void);
++extern void SDLCALL Cocoa_RelativeMouseCGEventDeltasChanged(void *userdata, const char *name, const char *oldValue, const char *hint);
+ extern void Cocoa_HandleMouseEvent(SDL_VideoDevice *_this, NSEvent *event);
+ extern void Cocoa_HandleMouseWheel(SDL_Window *window, NSEvent *event);
+ extern void Cocoa_HandleMouseWarp(CGFloat x, CGFloat y);
+diff --git a/src/video/cocoa/SDL_cocoamouse.m b/src/video/cocoa/SDL_cocoamouse.m
+index a083150daa..c3120a39a9 100644
+--- a/src/video/cocoa/SDL_cocoamouse.m
++++ b/src/video/cocoa/SDL_cocoamouse.m
+@@ -25,6 +25,7 @@
+ #include "SDL_cocoamouse.h"
+ #include "SDL_cocoavideo.h"
+ 
++#include "../../SDL_hints_c.h"
+ #include "../../events/SDL_mouse_c.h"
+ 
+ #import <GameController/GameController.h>
+@@ -853,6 +854,13 @@ static void Cocoa_ReconcileButtonState(NSEvent *event)
+     }
+ }
+ 
++static SDL_AtomicInt cocoa_relative_cgevent_deltas;
++
++void SDLCALL Cocoa_RelativeMouseCGEventDeltasChanged(void *userdata, const char *name, const char *oldValue, const char *hint)
++{
++    SDL_SetAtomicInt(&cocoa_relative_cgevent_deltas, SDL_GetStringBoolean(hint, false) ? 1 : 0);
++}
++
+ void Cocoa_HandleMouseEvent(SDL_VideoDevice *_this, NSEvent *event)
+ {
+     SDL_MouseID mouseID = SDL_DEFAULT_MOUSE_ID;
+@@ -961,6 +969,15 @@ void Cocoa_HandleMouseEvent(SDL_VideoDevice *_this, NSEvent *event)
+     deltaX = [event deltaX];
+     deltaY = [event deltaY];
+ 
++    if (!mouse->enable_relative_system_scale && SDL_GetAtomicInt(&cocoa_relative_cgevent_deltas)) {
++        // The NSEvent owns the CGEvent. Synthetic events may lack one.
++        CGEventRef cg_event = [event CGEvent];
++        if (cg_event) {
++            deltaX = (float)CGEventGetIntegerValueField(cg_event, kCGMouseEventDeltaX);
++            deltaY = (float)CGEventGetIntegerValueField(cg_event, kCGMouseEventDeltaY);
++        }
++    }
++
+     if (seenWarp) {
+         SDL_CocoaVideoData *videodata = (__bridge SDL_CocoaVideoData *)_this->internal;
+         deltaX += (lastMoveX - data->lastWarpX);
+diff --git a/src/video/cocoa/SDL_cocoavideo.m b/src/video/cocoa/SDL_cocoavideo.m
+index 59ad210d36..5e025d24c8 100644
+--- a/src/video/cocoa/SDL_cocoavideo.m
++++ b/src/video/cocoa/SDL_cocoavideo.m
+@@ -221,6 +221,7 @@ static bool Cocoa_VideoInit(SDL_VideoDevice *_this)
+ 
+         data.allow_spaces = SDL_GetHintBoolean(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, true);
+         data.trackpad_is_touch_only = SDL_GetHintBoolean(SDL_HINT_TRACKPAD_IS_TOUCH_ONLY, false);
++        SDL_AddHintCallback(SDL_HINT_MAC_RELATIVE_MOUSE_CGEVENT_DELTAS, Cocoa_RelativeMouseCGEventDeltasChanged, NULL);
+         SDL_AddHintCallback(SDL_HINT_VIDEO_MAC_FULLSCREEN_MENU_VISIBILITY, Cocoa_MenuVisibilityCallback, NULL);
+ 
+         data.swaplock = SDL_CreateMutex();
+@@ -244,6 +245,7 @@ void Cocoa_VideoQuit(SDL_VideoDevice *_this)
+             CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, false);
+         } while ((SDL_GetTicks() - start) <= 20);
+ 
++        SDL_RemoveHintCallback(SDL_HINT_MAC_RELATIVE_MOUSE_CGEVENT_DELTAS, Cocoa_RelativeMouseCGEventDeltasChanged, NULL);
+         Cocoa_QuitModes(_this);
+         Cocoa_QuitKeyboard(_this);
+         Cocoa_QuitGCMouse();

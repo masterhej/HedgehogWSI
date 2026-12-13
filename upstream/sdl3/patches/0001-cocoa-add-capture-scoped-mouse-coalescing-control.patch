@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HedgehogWSI Contributors <hedgehogwsi@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:00:00 +0000
+Subject: [PATCH 1/3] cocoa: Add capture-scoped mouse coalescing control
+
+Let applications request more frequent Cocoa motion events during
+relative input. Save the process-wide setting after a successful cursor
+disassociation and restore it on release, deactivation or shutdown.
+Restore it even if re-associating the cursor fails.
+
+Track actual capture separately from SDL's requested mode. A window
+move or focus click can defer capture until the window listener retries.
+---
+ include/SDL3/SDL_hints.h         |   17 ++++++++++
+ src/video/cocoa/SDL_cocoamouse.m |   63 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 80 insertions(+)
+
+diff --git a/include/SDL3/SDL_hints.h b/include/SDL3/SDL_hints.h
+index 9e9be71c0f..74026d4932 100644
+--- a/include/SDL3/SDL_hints.h
++++ b/include/SDL3/SDL_hints.h
+@@ -2809,6 +2809,23 @@ extern "C" {
+  */
+ #define SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK "SDL_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK"
+ 
++/**
++ * A variable controlling mouse event coalescing in relative mode on macOS.
++ *
++ * The variable can be set to the following values:
++ *
++ * - "0": Disable mouse event coalescing while relative mode is active.
++ * - "1": Leave the application's coalescing setting unchanged. (default)
++ *
++ * Coalescing applies to the entire application. SDL restores the previous
++ * setting when the application loses focus or leaves relative mode.
++ *
++ * This hint should be set before enabling relative mouse mode.
++ *
++ * \since This hint is available since SDL 3.6.0.
++ */
++#define SDL_HINT_MAC_MOUSE_COALESCING "SDL_MAC_MOUSE_COALESCING"
++
+ /**
+  * A variable controlling whether dispatching OpenGL context updates should
+  * block the dispatching thread until the main thread finishes processing on
+diff --git a/src/video/cocoa/SDL_cocoamouse.m b/src/video/cocoa/SDL_cocoamouse.m
+index 284dd3aba4..a083150daa 100644
+--- a/src/video/cocoa/SDL_cocoamouse.m
++++ b/src/video/cocoa/SDL_cocoamouse.m
+@@ -632,6 +632,53 @@ static bool Cocoa_WarpMouse(SDL_Window *window, float x, float y)
+     return Cocoa_WarpMouseGlobal(window->x + x, window->y + y);
+ }
+ 
++// NSEvent coalescing is process-wide. Save its value only once per capture.
++static bool cocoa_relative_mouse_captured;
++static bool cocoa_coalescing_overridden;
++static BOOL cocoa_previous_coalescing;
++static id cocoa_resign_active_observer;
++static id cocoa_become_active_observer;
++
++static void Cocoa_UpdateMouseCoalescing(bool active)
++{
++    if (active && !SDL_GetHintBoolean(SDL_HINT_MAC_MOUSE_COALESCING, true)) {
++        if (!cocoa_coalescing_overridden) {
++            cocoa_previous_coalescing = [NSEvent isMouseCoalescingEnabled];
++            [NSEvent setMouseCoalescingEnabled:NO];
++            cocoa_coalescing_overridden = true;
++        }
++    } else if (cocoa_coalescing_overridden) {
++        [NSEvent setMouseCoalescingEnabled:cocoa_previous_coalescing];
++        cocoa_coalescing_overridden = false;
++    }
++}
++
++static void Cocoa_InitMouseCoalescing(void)
++{
++    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++
++    cocoa_resign_active_observer = [center
++        addObserverForName:NSApplicationDidResignActiveNotification
++                    object:NSApp
++                     queue:nil
++                usingBlock:^(NSNotification *note) {
++                    Cocoa_UpdateMouseCoalescing(false);
++                }];
++    cocoa_become_active_observer = [center
++        addObserverForName:NSApplicationDidBecomeActiveNotification
++                    object:NSApp
++                     queue:nil
++                usingBlock:^(NSNotification *note) {
++                    SDL_Window *window = SDL_GetKeyboardFocus();
++                    if (window && cocoa_relative_mouse_captured && SDL_GetMouse()->relative_mode) {
++                        SDL_CocoaWindowData *data = (__bridge SDL_CocoaWindowData *)window->internal;
++                        if (data && ![data.listener isMovingOrFocusClickPending]) {
++                            Cocoa_UpdateMouseCoalescing(true);
++                        }
++                    }
++                }];
++}
++
+ static bool Cocoa_SetRelativeMouseMode(bool enabled)
+ {
+     CGError result;
+@@ -675,6 +722,9 @@ static bool Cocoa_SetRelativeMouseMode(bool enabled)
+         DLog("Turning off.");
+         result = CGAssociateMouseAndMouseCursorPosition(YES);
+     }
++    // A failed release must still restore the application setting.
++    cocoa_relative_mouse_captured = enabled && result == kCGErrorSuccess;
++    Cocoa_UpdateMouseCoalescing(cocoa_relative_mouse_captured && [NSApp isActive]);
+     if (result != kCGErrorSuccess) {
+         return SDL_SetError("CGAssociateMouseAndMouseCursorPosition() failed");
+     }
+@@ -743,6 +793,7 @@ bool Cocoa_InitMouse(SDL_VideoDevice *_this)
+     location = [NSEvent mouseLocation];
+     data->lastMoveX = location.x;
+     data->lastMoveY = location.y;
++    Cocoa_InitMouseCoalescing();
+     return true;
+ }
+ 
+@@ -978,6 +1029,18 @@ void Cocoa_HandleMouseWarp(CGFloat x, CGFloat y)
+ 
+ void Cocoa_QuitMouse(SDL_VideoDevice *_this)
+ {
++    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++
++    if (cocoa_resign_active_observer) {
++        [center removeObserver:cocoa_resign_active_observer];
++        cocoa_resign_active_observer = nil;
++    }
++    if (cocoa_become_active_observer) {
++        [center removeObserver:cocoa_become_active_observer];
++        cocoa_become_active_observer = nil;
++    }
++    cocoa_relative_mouse_captured = false;
++    Cocoa_UpdateMouseCoalescing(false);
+ }
+ 
+ #endif // SDL_VIDEO_DRIVER_COCOA
