@@ -56,7 +56,7 @@ fi
 # 6. Heavy fill stress test (proves blit overhead on GPU-bound workloads)
 run_case "P4_heavy_fill_stock" "$BENCH" --mode windowed --width 1680 --height 1050 --fill-scale 4 --transfer-dst 0
 
-# 7. Patched HedgehogWSI MoltenVK (if built) — identical-binary OFF control vs ON
+# 7. Patched HedgehogWSI MoltenVK (if built): identical-binary OFF control vs ON
 if [[ -n "$PATCHED_MVK_ICD" && -f "$PATCHED_MVK_ICD" ]]; then
   VK_DRIVER_FILES="$PATCHED_MVK_ICD" MVK_CONFIG_DECOUPLED_PRESENTATION=0 \
     run_case "P1_hedgehog_mvk_control_off_windowed" "$BENCH" --mode windowed --width 1280 --height 720 --transfer-dst 0 --qos 1

@@ -1,4 +1,4 @@
-# RFC — Decouple KosmicKrisp Metal WSI from drawable acquisition
+# RFC: Decouple KosmicKrisp Metal WSI from drawable acquisition
 
 > **Implementation status (2026-12-12):** Implemented as a clean opt-in patch (`MESA_VK_WSI_METAL_DECOUPLED=1`) against upstream Mesa `cad5ef5553` in [patches/0001-wsi-metal-add-opt-in-decoupled-async-presenter-for-kosmickrisp.patch](patches/0001-wsi-metal-add-opt-in-decoupled-async-presenter-for-kosmickrisp.patch) with reproducible build script [build_kosmickrisp_macos.sh](build_kosmickrisp_macos.sh) and usage guide [README.md](README.md). Verified warning-free on Apple M4 (`macOS 27.2.1`, Metal 4), **6/6 PASS** with 0 errors under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`, and benchmarked head-to-head against Stock KosmicKrisp and MoltenVK in [benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md](../../benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md) (`120.0 → 1,414.1 FPS` on `hedgehogwsi-bench`, `120.0 → 945.6 FPS` on `vkQuake + LibreQuake`, `7.46×–23.21×` on `SaschaWillems/Vulkan`, FIFO strictly untouched).
 

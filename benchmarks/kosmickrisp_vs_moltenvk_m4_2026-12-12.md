@@ -1,6 +1,6 @@
-# HedgehogWSI Mesa KosmicKrisp vs. MoltenVK — Head-to-Head Apple M4 Benchmarks
+# HedgehogWSI Mesa KosmicKrisp vs. MoltenVK: Head-to-Head Apple M4 Benchmarks
 
-Complete live Apple M4 hardware verification and 4-way benchmark comparison of **Stock MoltenVK**, **HedgehogWSI-Patched MoltenVK**, **Stock Mesa KosmicKrisp**, and **HedgehogWSI-Patched Mesa KosmicKrisp** (`MESA_VK_WSI_METAL_DECOUPLED=1`) — using **zero game-engine dependencies**.
+Complete live Apple M4 hardware verification and 4-way benchmark comparison of **Stock MoltenVK**, **HedgehogWSI-Patched MoltenVK**, **Stock Mesa KosmicKrisp**, and **HedgehogWSI-Patched Mesa KosmicKrisp** (`MESA_VK_WSI_METAL_DECOUPLED=1`), using **zero game-engine dependencies**.
 
 - **Date:** 2026-12-12 (UTC `2026-12-13T06:07:40Z` – `07:29:28Z`)
 - **Hardware:** Apple M4 Mac mini (10-core Apple M4 GPU, 16 GiB unified memory, GPU Family Metal 4 / Apple 9, 12,125 MB GPU memory)
@@ -35,17 +35,17 @@ Every modified/added Mesa and KosmicKrisp file (`wsi_common.c`, `wsi_common_meta
 
 ---
 
-## 2. Standalone WSI Benchmark (`hedgehogwsi-bench`) — KosmicKrisp P0–P4 Matrix
+## 2. Standalone WSI Benchmark (`hedgehogwsi-bench`): KosmicKrisp P0–P4 Matrix
 
 | Case (6 s measured, 1 s warmup; P0 4 s) | Stock KosmicKrisp | Control (`DECOUPLED=0`) | **HedgehogWSI KosmicKrisp (`DECOUPLED=1`)** | Speedup / Delta |
 |---|---:|---:|---:|---|
-| **P0 Offscreen 720p (GPU ceiling)** | 1,400.4 FPS (`0.692 ms` p50) | — | **1,401.3 FPS** (`0.692 ms` p50) | **100.1% ceiling** |
-| **P0 Offscreen 1050p (GPU ceiling)** | — | — | **849.5 FPS** (`1.172 ms` p50) | Reference ceiling |
+| **P0 Offscreen 720p (GPU ceiling)** | 1,400.4 FPS (`0.692 ms` p50) | - | **1,401.3 FPS** (`0.692 ms` p50) | **100.1% ceiling** |
+| **P0 Offscreen 1050p (GPU ceiling)** | - | - | **849.5 FPS** (`1.172 ms` p50) | Reference ceiling |
 | **P1 Windowed 720p (`IMMEDIATE`)** | 120.01 FPS (104.3 1% low, `8.111 ms` acq) | 120.01 FPS (105.3 1% low, `8.134 ms` acq) | **1,414.07 FPS (766.3 1% low, `0.000 ms` acq)** | **11.78× FPS**, **7.35× 1% low**, **100.9% of offscreen ceiling** |
 | **P2 Fullscreen 1050p (`IMMEDIATE`)** | 119.99 FPS (105.3 1% low, `8.137 ms` acq) | 120.01 FPS (104.2 1% low, `8.123 ms` acq) | **842.30 FPS (559.2 1% low, `0.000 ms` acq)** | **7.02× FPS**, **5.31× 1% low**, **99.2% of offscreen ceiling** |
-| **P3 VSync FIFO 720p (`acquire-first`)** | 119.99 FPS (`6.505 ms` acq) | — | **119.99 FPS (`6.552 ms` acq)** | **FIFO strictly untouched** |
-| **P3 VSync FIFO 720p + `libhedgehog` JIT Pacer** | 119.99 FPS (`6.505 ms` acq) | — | **119.69 FPS (`2.176 ms` acq, `5.996 ms` JIT sleep)** | **−66.8% post-input acquire stall** |
-| **P4 Heavy 4× Fill 720p (`IMMEDIATE`)** | — | 120.02 FPS (105.4 1% low, `8.130 ms` acq) | **486.46 FPS (256.9 1% low, `0.000 ms` acq)** | **4.05× FPS**, **2.44× 1% low** |
+| **P3 VSync FIFO 720p (`acquire-first`)** | 119.99 FPS (`6.505 ms` acq) | - | **119.99 FPS (`6.552 ms` acq)** | **FIFO strictly untouched** |
+| **P3 VSync FIFO 720p + `libhedgehog` JIT Pacer** | 119.99 FPS (`6.505 ms` acq) | - | **119.69 FPS (`2.176 ms` acq, `5.996 ms` JIT sleep)** | **−66.8% post-input acquire stall** |
+| **P4 Heavy 4× Fill 720p (`IMMEDIATE`)** | - | 120.02 FPS (105.4 1% low, `8.130 ms` acq) | **486.46 FPS (256.9 1% low, `0.000 ms` acq)** | **4.05× FPS**, **2.44× 1% low** |
 
 ### Live `VK_LAYER_HEDGEHOG_macos_latency` Stall Attribution (Windowed 720p, KosmicKrisp)
 
@@ -70,12 +70,12 @@ Unlike Stock MoltenVK (which stalls inside `vkQueueSubmit` due to lazy drawable 
 | **720p `demo2` (4,570 f)** | 120.0 FPS | 501.3 FPS | 120.0 FPS | 120.0 FPS | **837.3 FPS** | **6.98×** (**1.67×** vs. MVK) |
 | **720p `demo3` (3,237 f)** | 119.8 FPS | 498.0 FPS | 120.0 FPS | 120.0 FPS | **913.2 FPS** | **7.61×** (**1.83×** vs. MVK) |
 | **1080p FS `demo1` (4,527 f)** | 120.0 FPS | 339.6 FPS | 120.0 FPS | 120.0 FPS | **748.8 FPS** | **6.24×** (**2.20×** vs. MVK) |
-| **720p VSync FIFO `demo3`** | 120.0 FPS | 120.0 FPS | 120.0 FPS | — | **120.0 FPS** *(see note)* | **FIFO untouched** |
+| **720p VSync FIFO `demo3`** | 120.0 FPS | 120.0 FPS | 120.0 FPS | - | **120.0 FPS** *(see note)* | **FIFO untouched** |
 
 - **Live `VK_LAYER_HEDGEHOG_macos_latency` telemetry on `vkQuake 720p demo1` (KosmicKrisp):**
   - Stock KosmicKrisp: `acquire_mean = 5.840 ms`, `submit_mean = 0.565 ms`, `present_mean = 0.023 ms`
   - **HedgehogWSI KosmicKrisp (`DECOUPLED=1`):** `acquire_mean = 0.001 ms` (**5,840× lower**), `submit_mean = 0.489 ms`, `present_mean = 0.012 ms`
-- **Honest Note on `vkQuake` FIFO Shutdown:** All 4 decoupled `vkQuake` runs (`demo1`, `demo2`, `demo3`, `1080p fs`, exercising `VK_KHR_present_id2`/`VK_KHR_present_wait2` and `A2B10G10R10`) exited cleanly with `rc = 0`. In `vkq_hedgehog_on_720p_vsync_demo3` (which uses the untouched stock FIFO path with `minImageCount = 3` and `chain->presenter == NULL`), `vkQuake` completed all 3,237 frames (`120.0 fps`) and then exited with `rc = -11` during `dlclose` teardown — matching an upstream stock FIFO `addPresentedHandler` shutdown race when `vkQuake` activates `VK_KHR_present_wait2` under `vid_vsync 1`.
+- **Honest Note on `vkQuake` FIFO Shutdown:** All 4 decoupled `vkQuake` runs (`demo1`, `demo2`, `demo3`, `1080p fs`, exercising `VK_KHR_present_id2`/`VK_KHR_present_wait2` and `A2B10G10R10`) exited cleanly with `rc = 0`. In `vkq_hedgehog_on_720p_vsync_demo3` (which uses the untouched stock FIFO path with `minImageCount = 3` and `chain->presenter == NULL`), `vkQuake` completed all 3,237 frames (`120.0 fps`) and then exited with `rc = -11` during `dlclose` teardown, matching an upstream stock FIFO `addPresentedHandler` shutdown race when `vkQuake` activates `VK_KHR_present_wait2` under `vid_vsync 1`.
 
 ### B. `SaschaWillems/Vulkan` Unmodified 3D Rendering Suite (1280×720, 6 s measured, raw per-frame CSV)
 
@@ -95,6 +95,6 @@ Unlike Stock MoltenVK (which stalls inside `vkQueueSubmit` due to lazy drawable 
 
 ## 4. Key Takeaways
 
-1. **Same Core Bottleneck, Both macOS Vulkan Drivers:** Both Stock MoltenVK `1.4.2` and Stock Mesa KosmicKrisp `27.0.0-devel` hit the exact same **120.0 FPS** `CAMetalLayer.nextDrawable` wall on Apple M4 — MoltenVK inside `vkQueueSubmit` (`5.4–6.5 ms`), KosmicKrisp inside `vkAcquireNextImageKHR` (`5.8–8.1 ms`).
+1. **Same Core Bottleneck, Both macOS Vulkan Drivers:** Both Stock MoltenVK `1.4.2` and Stock Mesa KosmicKrisp `27.0.0-devel` hit the exact same **120.0 FPS** `CAMetalLayer.nextDrawable` wall on Apple M4: MoltenVK inside `vkQueueSubmit` (`5.4–6.5 ms`), and KosmicKrisp inside `vkAcquireNextImageKHR` (`5.8–8.1 ms`).
 2. **HedgehogWSI Unlocks KosmicKrisp's True Metal 4 Performance:** Once the WSI stall is removed, KosmicKrisp's native NIR→MSL Metal 4 pipeline runs **`vkQuake` 1.67×–2.20× faster than patched MoltenVK** (`945.6 FPS` 720p / `748.8 FPS` 1080p fullscreen vs. `507.5` / `339.6 FPS`) and delivers **30%–72% higher 1% lows across all four `SaschaWillems/Vulkan` 3D scenes** (`887–1,554 FPS` 1% lows vs. `459–1,099 FPS`).
 3. **Zero Cost When Disabled, Zero Metal Validation Errors, FIFO Strictly Untouched:** Identical-binary Control (`MESA_VK_WSI_METAL_DECOUPLED=0`) matches Stock KosmicKrisp across every test; `VK_PRESENT_MODE_FIFO_KHR` remains on Mesa's stock path even when `MESA_VK_WSI_METAL_DECOUPLED=1`; and all 6 `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` modes passed with 0 errors.

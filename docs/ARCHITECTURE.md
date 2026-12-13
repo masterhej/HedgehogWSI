@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Three distinct mechanisms drive competitive macOS frame pacing and input responsiveness on Apple Silicon. Keeping them separated — and putting each in the right architectural layer — is the difference between a rock-solid developer ecosystem and a brittle driver hack:
+Three distinct mechanisms drive competitive macOS frame pacing and input responsiveness on Apple Silicon. Keeping them separated, and putting each in the right architectural layer, is the difference between a rock-solid developer ecosystem and a brittle driver hack:
 
 | Mechanism | Where It Belongs | Why |
 |---|---|---|

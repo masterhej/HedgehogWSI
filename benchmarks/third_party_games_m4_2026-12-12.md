@@ -1,6 +1,6 @@
 # HedgehogWSI Third-Party Open-Source Vulkan Games & 3D Benchmarks (Apple M4)
 
-Independent, zero-engine verification of HedgehogWSI's decoupled MoltenVK presenter (`MVK_CONFIG_DECOUPLED_PRESENTATION=1`) and explicit Vulkan telemetry layer (`VK_LAYER_HEDGEHOG_macos_latency`) on **three completely unrelated free open-source Vulkan projects** — with **zero game-engine dependencies**.
+Independent, zero-engine verification of HedgehogWSI's decoupled MoltenVK presenter (`MVK_CONFIG_DECOUPLED_PRESENTATION=1`) and explicit Vulkan telemetry layer (`VK_LAYER_HEDGEHOG_macos_latency`) on **three completely unrelated free open-source Vulkan projects**, with **zero game-engine dependencies**.
 
 - **Date:** 2026-12-12 (UTC `2026-12-13T04:49:58Z` – `05:03:35Z`)
 - **Hardware:** Apple M4 Mac mini (10-core Apple M4 GPU, 16 GiB unified memory, Metal 4)
@@ -16,14 +16,14 @@ Independent, zero-engine verification of HedgehogWSI's decoupled MoltenVK presen
 
 ## 1. Quake3e (Unmodified Prebuilt macOS arm64 Vulkan Binary) + OpenArena 0.8.8
 
-- **Engine:** Official prebuilt `quake3e-vulkan.aarch64` from `ec-/Quake3e` (zero source modifications, zero recompilation — pure drop-in `VK_DRIVER_FILES` swap)
+- **Engine:** Official prebuilt `quake3e-vulkan.aarch64` from `ec-/Quake3e` (zero source modifications, zero recompilation; pure drop-in `VK_DRIVER_FILES` swap)
 - **Game Data:** Free GPLv2 `OpenArena 0.8.8` (`baseoa`, built-in `demo088-test1.dm_71`, **3,398 frames**)
 
 | Configuration (`demo088-test1`, 3,398 frames) | Stock MoltenVK `1.4.2` | Control (`DECOUPLED=0`) | **HedgehogWSI (`DECOUPLED=1`)** | Speedup |
 |---|---:|---:|---:|---:|
 | **1280×720 Windowed (Uncapped)** | 120.0 FPS (28.3 s) | 120.0 FPS (28.3 s) | **2,093.7 FPS (1.62 s)** | **17.45×** |
 | **1920×1080 Fullscreen (Uncapped)** | 120.0 FPS (28.3 s) | 120.0 FPS (28.3 s) | **1,921.9 FPS (1.77 s)** | **16.02×** |
-| **1280×720 Windowed VSync (`r_swapInterval 1`, FIFO check)** | 120.0 FPS (28.3 s) | — | **120.0 FPS (28.3 s)** | **FIFO untouched** |
+| **1280×720 Windowed VSync (`r_swapInterval 1`, FIFO check)** | 120.0 FPS (28.3 s) | - | **120.0 FPS (28.3 s)** | **FIFO untouched** |
 
 **Live `VK_LAYER_HEDGEHOG_macos_latency` Stall Attribution on Quake3e 720p (3,413 presented frames):**
 - **Stock MoltenVK:** `acquire_mean = 0.027 ms`, **`submit_mean = 5.362 ms`** (`p99 = 8.040 ms`), `present_mean = 0.019 ms`
@@ -43,7 +43,7 @@ Independent, zero-engine verification of HedgehogWSI's decoupled MoltenVK presen
 | **720p Windowed `demo2` (4,570 frames)** | 120.0 FPS (38.1 s) | 120.0 FPS (38.1 s) | **501.3 FPS (9.1 s)** | **4.18×** |
 | **720p Windowed `demo3` (3,237 frames)** | 119.8 FPS (27.0 s) | 119.8 FPS (27.0 s) | **498.0 FPS (6.5 s)** | **4.16×** |
 | **1080p Fullscreen `demo1` (4,527 frames)** | 120.0 FPS (37.7 s) | 120.0 FPS (37.7 s) | **339.6 FPS (13.3 s)** | **2.83×** |
-| **720p Windowed VSync `demo3` (`vid_vsync 1`, FIFO check)** | 120.0 FPS (27.0 s) | — | **120.0 FPS (27.0 s)** | **FIFO untouched** |
+| **720p Windowed VSync `demo3` (`vid_vsync 1`, FIFO check)** | 120.0 FPS (27.0 s) | - | **120.0 FPS (27.0 s)** | **FIFO untouched** |
 
 ---
 
