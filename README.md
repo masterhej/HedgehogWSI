@@ -2,17 +2,17 @@
 
 **Low-latency macOS Vulkan & Metal presentation, JIT frame pacing, and raw mouse input for Apple Silicon.**
 
-Ported out of **[SHADOWFRAG](https://shadowfrag.com)** by **Aleksandr Oreshkin** ([CYBERFRACTURE.COM](https://cyberfracture.com)) and released under the **[MIT License](LICENSE)**.
+Open-sourced under the **[MIT License](LICENSE)**.
 
 ![HedgehogWSI: How Decoupled Presentation & JIT Pacing Cut macOS Gaming Latency](docs/assets/hedgehogwsi-explainer.png)
 
 ---
 
-## Origin Story: Ported Out of SHADOWFRAG
+## Origin Story: Built for SHADOWFRAG
 
-HedgehogWSI began inside the macOS renderer of **[SHADOWFRAG](https://shadowfrag.com)**, a high-speed competitive arena shooter where every millisecond of input latency and 1% low stability directly affects gunfights. While bringing SHADOWFRAG to Apple Silicon, we hit a wall that affects Vulkan games across macOS: even with VSync disabled, Core Animation's 3-drawable queue capped presentation at 120 FPS and stalled the render loop for 6-8 ms on every frame.
+HedgehogWSI was originally engineered in-house for our own macOS renderer powering **[SHADOWFRAG](https://shadowfrag.com)**, a high-speed competitive arena shooter where every millisecond of input latency and 1% low stability directly affects gunfights. While bringing SHADOWFRAG to Apple Silicon, we hit a wall that affects Vulkan games across macOS: even with VSync disabled, Core Animation's 3-drawable queue capped presentation at 120 FPS and stalled the render loop for 6-8 ms on every frame.
 
-Once we engineered decoupled asynchronous presentation, pre-input JIT frame pacing, and raw uncoalesced mouse input to hit competitive PC-grade responsiveness in **[SHADOWFRAG](https://shadowfrag.com)**, it was obvious the exact same bottleneck was holding back the rest of macOS gaming. Rather than keeping the solution locked inside a single title, we ported the entire presentation, pacing, and raw-input stack out of SHADOWFRAG into this clean, engine-independent MIT project (along with upstream patches for MoltenVK, Mesa KosmicKrisp, and SDL3) for the benefit of all Mac gamers and developers.
+Once we built decoupled asynchronous presentation, pre-input JIT frame pacing, and raw uncoalesced mouse input to hit competitive PC-grade responsiveness in **[SHADOWFRAG](https://shadowfrag.com)**, it was obvious the exact same bottleneck was holding back the rest of macOS gaming. Rather than keeping that work private inside our own game engine, we extracted our presentation, pacing, and raw-input stack into this standalone, engine-independent MIT project (along with upstream patches for MoltenVK, Mesa KosmicKrisp, and SDL3) so every Mac gamer and developer can benefit from it.
 
 ---
 
@@ -185,7 +185,7 @@ Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `0` for 100% stock Mesa KosmicKr
 
 ## Credits & License
 
-- **Originated In:** **[SHADOWFRAG](https://shadowfrag.com)** (ported out as a standalone open-source project for all macOS gamers and developers)
+- **Originally Built For:** **[SHADOWFRAG](https://shadowfrag.com)** (extracted from our own engine and open-sourced for all macOS gamers and developers)
 - **Author:** **Aleksandr Oreshkin**
 - **Organization / Web:** **[CYBERFRACTURE.COM](https://cyberfracture.com)**
 - **License:** **[MIT License](LICENSE)** (Copyright (c) 2026 Aleksandr Oreshkin / CYBERFRACTURE.COM)
