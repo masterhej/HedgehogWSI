@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: HedgehogWSI Contributors <hedgehogwsi@users.noreply.github.com>
+From: Aleksandr Oreshkin <alex@oreshkin.org>
 Date: Sat, 12 Dec 2026 00:00:00 +0000
 Subject: [PATCH 2/3] cocoa: Support CGEvent unaccelerated relative deltas
 
@@ -9,6 +9,7 @@ precedence, system scaling, warp compensation and the NSEvent fallback.
 
 Cache the hint atomically for the lifetime of the Cocoa video driver
 so each mouse movement avoids locking the hints table.
+Signed-off-by: Aleksandr Oreshkin <alex@oreshkin.org>
 ---
  include/SDL3/SDL_hints.h         |   18 ++++++++++++++++++
  src/video/cocoa/SDL_cocoamouse.h |    1 +

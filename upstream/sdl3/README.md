@@ -2,6 +2,8 @@
 
 This series targets [libsdl-org/SDL at 9a8de4a](https://github.com/libsdl-org/SDL/commit/9a8de4a) (SDL 3.6-dev). All three hints preserve existing behavior when unset. The patches retain SDL's zlib notices and use the Cocoa driver's existing Objective-C ARC model.
 
+> **Upstream policy note:** `libsdl-org/SDL` explicitly prohibits LLM-generated pull requests (`PULL_REQUEST_TEMPLATE.md`). In compliance with SDL's policy, these patches are not submitted upstream and are maintained here as clean, DCO-signed patches for local or custom SDL3 builds.
+
 ## Checking the series
 
 Run these checks from the repository root with an unchanged `.cache/ref-sdl3` at `9a8de4a`. First check patch 1 alone, then pass all three files to Git in numerical order. The final command feeds Git one continuous patch stream so each later diff sees the earlier changes in memory. All three checks leave the reference tree untouched.

@@ -1,0 +1,1704 @@
+From d6ad89733fee4bd268aa495728c738d80702bb35 Mon Sep 17 00:00:00 2001
+From: Aleksandr Oreshkin <alex@oreshkin.org>
+Date: Sun, 13 Dec 2026 03:20:52 -0800
+Subject: [PATCH 2/3] wsi/metal: add opt-in decoupled async presenter for
+ IMMEDIATE
+
+Add an opt-in asynchronous latest-completed-frame Metal 3 presenter gated
+behind MESA_VK_WSI_METAL_DECOUPLED=true (default false) for hardware Metal
+drivers on VK_PRESENT_MODE_IMMEDIATE_KHR swapchains.
+
+Key properties:
+- Default off; FIFO, software WSI, mixed-mode swapchains, and legacy 3-image
+  capabilities remain on the stock path.
+- Exposes up to 8 swapchain images via VK_KHR_surface_maintenance1 for
+  IMMEDIATE while rejecting stock fallback requests exceeding 3 images.
+- Strictly ordered VK_KHR_present_wait / present_wait2 completion across
+  superseded frames without treating dropped presentedTime == 0.0 as an error.
+- Drains in-flight renders, blits, and presented handler blocks on teardown,
+  uses reversible pause/resume/retire during oldSwapchain recreation, handles
+  linear-backed sRGB views, clamps wait slices, and backs off on nil drawables.
+
+Signed-off-by: Aleksandr Oreshkin <alex@oreshkin.org>
+Generated-by: LLM
+---
+ docs/envvars.rst                            |   9 +
+ src/vulkan/wsi/meson.build                  |   6 +-
+ src/vulkan/wsi/wsi_common_metal.c           | 402 ++++++++--
+ src/vulkan/wsi/wsi_common_metal_layer.h     |   2 +-
+ src/vulkan/wsi/wsi_common_metal_layer.m     |  29 +-
+ src/vulkan/wsi/wsi_common_metal_presenter.h |  61 ++
+ src/vulkan/wsi/wsi_common_metal_presenter.m | 830 ++++++++++++++++++++
+ 7 files changed, 1241 insertions(+), 98 deletions(-)
+ create mode 100644 src/vulkan/wsi/wsi_common_metal_presenter.h
+ create mode 100644 src/vulkan/wsi/wsi_common_metal_presenter.m
+
+diff --git a/docs/envvars.rst b/docs/envvars.rst
+index 3f13206..8d140bb 100644
+--- a/docs/envvars.rst
++++ b/docs/envvars.rst
+@@ -393,6 +393,15 @@ Core Mesa environment variables
+    ``VkSwapchainCreateInfoKHR::presentMode``. Values can be ``fifo``,
+    ``relaxed``, ``mailbox`` or ``immediate``.
+ 
++.. envvar:: MESA_VK_WSI_METAL_DECOUPLED
++
++   Set to ``true`` to let KosmicKrisp acquire Metal drawables on a separate
++   thread for IMMEDIATE swapchains. While waiting for a drawable, the
++   presenter keeps only the latest completed frame. Applications that
++   query IMMEDIATE surface capabilities with surface maintenance can
++   request up to eight swapchain images. FIFO and software presentation
++   are unchanged. Disabled by default.
++
+ .. envvar:: MESA_VK_WSI_HEADLESS_SWAPCHAIN
+ 
+    Forces all swapchains to be headless (no rendering will be display
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index 403da70..67fc345 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -35,7 +35,11 @@ else
+ endif
+ 
+ if with_platform_macos
+-  files_vulkan_wsi += files('wsi_common_metal.c', 'wsi_common_metal_layer.m')
++  files_vulkan_wsi += files(
++    'wsi_common_metal.c',
++    'wsi_common_metal_layer.m',
++    'wsi_common_metal_presenter.m',
++  )
+ endif
+ 
+ if with_platform_display
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index ffad837..693cfdd 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -10,11 +10,13 @@
+ 
+ #include "util/cnd_monotonic.h"
+ #include "util/timespec.h"
++#include "util/u_debug.h"
+ #include "util/u_vector.h"
+ 
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
+ #include "wsi_common_metal_layer.h"
++#include "wsi_common_metal_presenter.h"
+ 
+ #include "vulkan/vulkan_core.h"
+ 
+@@ -44,6 +46,20 @@ static const VkPresentModeKHR present_modes[] = {
+    VK_PRESENT_MODE_FIFO_KHR,
+ };
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(wsi_metal_decoupled, "MESA_VK_WSI_METAL_DECOUPLED", false)
++
++static bool
++wsi_metal_supports_decoupled(const struct wsi_device *wsi)
++{
++   return !wsi->sw &&
++          (wsi->override_present_mode == VK_PRESENT_MODE_MAX_ENUM_KHR ||
++           wsi->override_present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) &&
++          wsi->metal.get_mtl_device &&
++          wsi->metal.get_image_mtl_texture &&
++          wsi->metal.get_semaphore_mtl_shared_event &&
++          debug_get_option_wsi_metal_decoupled();
++}
++
+ static VkResult
+ wsi_metal_surface_get_capabilities(VkIcdSurfaceBase *surface,
+                                  struct wsi_device *wsi_device,
+@@ -59,9 +75,6 @@ wsi_metal_surface_get_capabilities(VkIcdSurfaceBase *surface,
+    if (!caps->surfaceCapabilities.currentExtent.width && !caps->surfaceCapabilities.currentExtent.height)
+       caps->surfaceCapabilities.currentExtent.width = caps->surfaceCapabilities.currentExtent.height = UINT32_MAX;
+ 
+-   /* Force recommended 3 drawables, otherwise the OS frame pacing may slow
+-    * down presentation.
+-    */
+    caps->surfaceCapabilities.minImageCount = 3;
+    caps->surfaceCapabilities.maxImageCount = 3;
+ 
+@@ -121,6 +134,10 @@ wsi_metal_surface_get_capabilities2(VkIcdSurfaceBase *surface,
+       wsi_metal_surface_get_capabilities(surface, wsi_device,
+                                       caps);
+ 
++   if (present_mode && present_mode->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
++       wsi_metal_supports_decoupled(wsi_device))
++      caps->surfaceCapabilities.maxImageCount = WSI_METAL_MAX_IMAGES;
++
+    vk_foreach_struct(sType, ext, caps->pNext) {
+       switch (sType) {
+       case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR: {
+@@ -304,15 +321,16 @@ wsi_metal_surface_get_present_modes(VkIcdSurfaceBase *surface,
+                                        uint32_t* pPresentModeCount,
+                                        VkPresentModeKHR* pPresentModes)
+ {
++   const uint32_t count = ARRAY_SIZE(present_modes);
+    if (pPresentModes == NULL) {
+-      *pPresentModeCount = ARRAY_SIZE(present_modes);
++      *pPresentModeCount = count;
+       return VK_SUCCESS;
+    }
+ 
+-   *pPresentModeCount = MIN2(*pPresentModeCount, ARRAY_SIZE(present_modes));
++   *pPresentModeCount = MIN2(*pPresentModeCount, count);
+    typed_memcpy(pPresentModes, present_modes, *pPresentModeCount);
+ 
+-   return *pPresentModeCount < ARRAY_SIZE(present_modes) ? VK_INCOMPLETE : VK_SUCCESS;
++   return *pPresentModeCount < count ? VK_INCOMPLETE : VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -348,6 +366,7 @@ struct wsi_metal_present_info {
+ 
+    struct u_cnd_monotonic present_id_cond;
+    uint64_t present_id;
++   VkResult error;
+ };
+ 
+ struct wsi_metal_swapchain {
+@@ -359,7 +378,9 @@ struct wsi_metal_swapchain {
+    VkIcdSurfaceMetal *surface;
+ 
+    struct wsi_metal_layer_blit_context *blit_context;
++   struct wsi_metal_presenter *presenter;
+    struct wsi_metal_present_info *present_info;
++   bool queue_resident;
+ 
+    uint32_t current_image_index;
+ 
+@@ -403,7 +424,7 @@ wsi_metal_create_present_info()
+    return info;
+ }
+ 
+-static void
++void
+ wsi_metal_release_present_info(struct wsi_metal_present_info *info)
+ {
+    int ref_count = p_atomic_dec_return(&info->ref_count);
+@@ -594,6 +615,9 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
++   if (chain->presenter)
++      return wsi_metal_presenter_acquire(chain->presenter, info->timeout, image_index);
++
+    struct timespec start_time, end_time;
+    struct timespec rel_timeout;
+ 
+@@ -635,6 +659,11 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+    const struct wsi_device *wsi = wsi_chain->wsi;
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
++   if (chain->presenter) {
++      wsi_metal_presenter_release_images(chain->presenter, count, indices);
++      return VK_SUCCESS;
++   }
++
+    const uint32_t queue_count = chain->base.blit.queue != NULL ? 1 :
+                                 wsi->queue_family_count;
+ 
+@@ -670,7 +699,7 @@ wsi_metal_swapchain_set_present_mode(struct wsi_swapchain *wsi_chain,
+    wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
+ }
+ 
+-static void
++void
+ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+ {
+    struct wsi_metal_present_info *present_info = present_info_ptr;
+@@ -685,6 +714,16 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
+    wsi_metal_release_present_info(present_info);
+ }
+ 
++void
++wsi_metal_present_error(struct wsi_metal_present_info *info, VkResult error)
++{
++   mtx_lock(&info->mutex);
++   if (info->error == VK_SUCCESS)
++      info->error = error;
++   u_cnd_monotonic_broadcast(&info->present_id_cond);
++   mtx_unlock(&info->mutex);
++}
++
+ static VkResult
+ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+                                      uint32_t image_index,
+@@ -698,22 +737,33 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
+-   if (present_id && wsi_chain->present_wait_enabled) {
++   const uint64_t tracked_id = wsi_chain->present_wait_enabled ? present_id : 0;
++   if (tracked_id)
+       wsi_metal_retain_present_info(chain->present_info);
+-      wsi_metal_layer_add_presented_handler(
+-         image->drawable, wsi_metal_present_complete, chain->present_info,
+-         present_id);
+-   }
+ 
+-   if (wsi_chain->wsi->sw) {
+-      wsi_metal_layer_blit_and_present(chain->blit_context,
+-         &image->drawable,
+-         image->base.cpu_map,
+-         chain->extent.width, chain->extent.height,
+-         image->base.row_pitches[0]);
++   if (chain->presenter) {
++      VkResult result = wsi_metal_presenter_submit(
++         chain->presenter, image_index, image->base.present_ready_serial,
++         tracked_id);
++      if (result != VK_SUCCESS)
++         return result;
+    } else {
+-      /* Blit is already recorded, just present now */
+-      wsi_metal_layer_present(&image->drawable);
++      if (tracked_id) {
++         wsi_metal_layer_add_presented_handler(
++            image->drawable, wsi_metal_present_complete, chain->present_info,
++            tracked_id);
++      }
++
++      if (wsi_chain->wsi->sw) {
++         wsi_metal_layer_blit_and_present(chain->blit_context,
++            &image->drawable,
++            image->base.cpu_map,
++            chain->extent.width, chain->extent.height,
++            image->base.row_pitches[0]);
++      } else {
++         /* Blit is already recorded, just present now */
++         wsi_metal_layer_present(&image->drawable);
++      }
+    }
+ 
+    uint32_t width = 0u, height = 0u;
+@@ -736,21 +786,34 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+    if (timeout != 0)
+       abs_timeout = os_time_get_absolute_timeout(timeout);
+ 
+-   /* Need to observe that the swapchain semaphore has been unsignalled,
+-    * as this is guaranteed when a present is complete. */
+-   VkResult result = wsi_swapchain_wait_for_present_semaphore(
+-      &chain->base, waitValue, timeout);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
+-   timespec_from_nsec(&abs_timespec, abs_timeout);
++   /* A decoupled presenter can fail while a later GPU signal is pending.
++    * Wait for its notification first so errors can interrupt the wait. */
++   VkResult result = VK_SUCCESS;
++   if (!chain->presenter) {
++      result = wsi_swapchain_wait_for_present_semaphore(wsi_chain, waitValue, timeout);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ 
+    mtx_lock(&present_info->mutex);
+    while (present_info->present_id < waitValue) {
++      if (present_info->error != VK_SUCCESS) {
++         result = present_info->error;
++         break;
++      }
++
++      uint64_t deadline = abs_timeout;
++      if (chain->presenter) {
++         uint64_t now = os_time_get_nano();
++         deadline = MIN2(deadline, now + 3600ull * 1000000000);
++      }
++      timespec_from_nsec(&abs_timespec, deadline);
+       int ret = u_cnd_monotonic_timedwait(&present_info->present_id_cond,
+                                           &present_info->mutex,
+                                           &abs_timespec);
+       if (ret == thrd_timedout) {
++         if (deadline < abs_timeout)
++            continue;
+          result = VK_TIMEOUT;
+          break;
+       }
+@@ -761,6 +824,14 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+    }
+ 
+    mtx_unlock(&present_info->mutex);
++
++   if (chain->presenter && result == VK_SUCCESS) {
++      /* Observe consumption of the application's wait semaphores too. */
++      uint64_t now = os_time_get_nano();
++      uint64_t remaining = abs_timeout > now ? abs_timeout - now : 0;
++      result = wsi_swapchain_wait_for_present_semaphore(
++         wsi_chain, waitValue, timeout == UINT64_MAX ? UINT64_MAX : remaining);
++   }
+    return result;
+ }
+ 
+@@ -822,8 +893,7 @@ wsi_metal_create_image(const struct wsi_metal_swapchain *metal_chain,
+ 
+    VkResult result = wsi_create_image(chain, info, image);
+ 
+-   /* Software backends can just call common and return */
+-   if (wsi->sw || result != VK_SUCCESS)
++   if (wsi->sw || chain->blit.type == WSI_SWAPCHAIN_NO_BLIT || result != VK_SUCCESS)
+       return result;
+ 
+    /* We perform blit through rendering */
+@@ -845,6 +915,9 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+ 
++   if (chain->presenter)
++      wsi_metal_presenter_destroy(chain->presenter);
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
+       if (image->drawable) {
+@@ -861,7 +934,7 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+ 
+    wsi_metal_release_present_info(chain->present_info);
+ 
+-   if (chain->base.wsi->metal.get_mtl4_command_queue) {
++   if (chain->queue_resident) {
+       void *mtl4_queue = chain->base.wsi->metal.get_mtl4_command_queue(chain->base.device);
+       if (mtl4_queue)
+          wsi_metal_layer_remove_queue_resident(chain->surface->pLayer, mtl4_queue);
+@@ -874,6 +947,154 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++wsi_metal_prepare_presenter(const struct wsi_device *wsi, VkDevice device,
++                            const VkSwapchainCreateInfoKHR *info,
++                            const VkAllocationCallbacks *alloc,
++                            VkSemaphore *timeline, void **event)
++{
++   const VkSwapchainPresentModesCreateInfoKHR *modes =
++      vk_find_struct_const(info->pNext, SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR);
++   if (modes) {
++      for (uint32_t i = 0; i < modes->presentModeCount; i++) {
++         if (modes->pPresentModes[i] != VK_PRESENT_MODE_IMMEDIATE_KHR)
++            return VK_SUCCESS;
++      }
++   }
++
++   const VkSemaphoreTypeCreateInfo type_info = {
++      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
++      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
++   };
++   const VkSemaphoreCreateInfo sem_info = {
++      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
++      .pNext = &type_info,
++   };
++   VkResult result = wsi->CreateSemaphore(device, &sem_info, alloc, timeline);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* Decide before wsi_swapchain_init selects the blit path. */
++   *event = wsi->metal.get_semaphore_mtl_shared_event(*timeline);
++   if (!*event) {
++      wsi->DestroySemaphore(device, *timeline, alloc);
++      *timeline = VK_NULL_HANDLE;
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_metal_init_presenter(struct wsi_metal_swapchain *chain, void *event)
++{
++   struct wsi_swapchain *base = &chain->base;
++   const struct wsi_device *wsi = base->wsi;
++   void *device = wsi->metal.get_mtl_device(base->device);
++   if (!device)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   void *textures[WSI_METAL_MAX_IMAGES];
++   for (uint32_t i = 0; i < base->image_count; i++)
++      textures[i] = wsi->metal.get_image_mtl_texture(chain->images[i].base.image);
++
++   bool is_srgb = chain->vk_format == VK_FORMAT_B8G8R8A8_SRGB ||
++                  chain->vk_format == VK_FORMAT_R8G8B8A8_SRGB;
++   return wsi_metal_presenter_create(chain->surface->pLayer, device, event,
++                                     chain->opaque_composition, is_srgb,
++                                     base->image_count, textures,
++                                     chain->present_info, &chain->presenter);
++}
++
++static VkResult
++wsi_metal_configure_layer(const CAMetalLayer *layer, const struct wsi_device *wsi,
++                          const VkSwapchainCreateInfoKHR *info, void *device,
++                          uint32_t image_count)
++{
++   const uint32_t drawable_count = device ? CLAMP(image_count, 2u, 3u) : image_count;
++
++   /* Hardware presenters render into framebuffer-only drawables. Keep the
++    * layer non-opaque to work around Metal 4 composition issues. */
++   const bool opaque = info->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++   return wsi_metal_layer_configure(layer, device, info->imageExtent.width,
++                                    info->imageExtent.height, drawable_count,
++                                    info->imageFormat, info->imageColorSpace,
++                                    opaque && wsi->sw,
++                                    info->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR,
++                                    !wsi->sw);
++}
++
++static void
++wsi_metal_make_queue_resident(struct wsi_metal_swapchain *chain)
++{
++   const struct wsi_device *wsi = chain->base.wsi;
++   if (wsi->metal.get_mtl4_command_queue) {
++      void *queue = wsi->metal.get_mtl4_command_queue(chain->base.device);
++      if (queue) {
++         wsi_metal_layer_make_queue_resident(chain->surface->pLayer, queue);
++         chain->queue_resident = true;
++      }
++   }
++}
++
++static VkResult
++wsi_metal_finish_create(struct wsi_swapchain *base, const VkSwapchainCreateInfoKHR *info)
++{
++   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)base;
++   VK_FROM_HANDLE(wsi_metal_swapchain, old_chain, info->oldSwapchain);
++   struct wsi_metal_presenter *old = old_chain ? old_chain->presenter : NULL;
++   void *device = chain->presenter ? base->wsi->metal.get_mtl_device(base->device) : NULL;
++   if (chain->presenter && !device)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   /* Common WSI has finished allocating fences and semaphores. Layer
++    * configuration validates format and color space before changing either. */
++   if (old)
++      wsi_metal_presenter_pause(old);
++
++   VkResult result = wsi_metal_configure_layer(chain->surface->pLayer, base->wsi,
++                                               info, device, base->image_count);
++   if (old) {
++      if (result == VK_SUCCESS)
++         wsi_metal_presenter_retire(old);
++      else
++         wsi_metal_presenter_resume(old);
++   }
++   if (result == VK_SUCCESS && !chain->presenter)
++      wsi_metal_make_queue_resident(chain);
++   return result;
++}
++
++static VkResult
++wsi_metal_init_images(struct wsi_metal_swapchain *chain, void *event)
++{
++   VkResult result;
++   uint32_t created_image_count = 0;
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      result = wsi_metal_create_image(chain, &chain->base.image_info,
++                                      &chain->images[i]);
++      if (result != VK_SUCCESS)
++         goto fail_init_images;
++
++      chain->images[i].drawable = NULL;
++      created_image_count++;
++   }
++
++   if (event) {
++      result = wsi_metal_init_presenter(chain, event);
++      if (result != VK_SUCCESS)
++         goto fail_init_images;
++   }
++
++   if (chain->base.wsi->sw)
++      chain->blit_context = wsi_create_metal_layer_blit_context();
++
++   return VK_SUCCESS;
++
++fail_init_images:
++   for (uint32_t i = 0; i < created_image_count; i++)
++      wsi_metal_destroy_image(chain, &chain->images[i]);
++   return result;
++}
++
+ static VkResult
+ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+                                       VkDevice device,
+@@ -887,33 +1108,43 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+ 
+-   const int num_images = pCreateInfo->minImageCount;
+-   const bool opaque_composition =
+-      pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+-   const bool immediate_mode =
+-      pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+-
+-   /* Non-software implementations need to work around a Metal bug
+-    * when presenting through Metal4. This is accomplished through
+-    * setting the layer's opaque value to false. And since we will
+-    * be blitting to the drawable, which means rendering, we can
+-    * set the framebuffer only usage.
+-    */
+-   const bool layer_opaque = opaque_composition && wsi_device->sw;
+-   const bool framebuffer_only = !wsi_device->sw;
++   const VkPresentModeKHR mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
++   VkSemaphore timeline = VK_NULL_HANDLE;
++   void *event = NULL;
++   VkResult result;
++   if (pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
++       mode == VK_PRESENT_MODE_IMMEDIATE_KHR && wsi_metal_supports_decoupled(wsi_device)) {
++      result = wsi_metal_prepare_presenter(wsi_device, device, pCreateInfo, pAllocator,
++                                           &timeline, &event);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ 
+-   VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+-      pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+-      num_images, pCreateInfo->imageFormat, pCreateInfo->imageColorSpace,
+-      layer_opaque, immediate_mode, framebuffer_only);
+-   if (result != VK_SUCCESS)
+-      return result;
++   const bool decoupled = event != NULL;
++   /* Stock acquisition needs one layer drawable per swapchain image, even
++    * when an extended IMMEDIATE request falls back to the stock path. */
++   if (!decoupled && pCreateInfo->minImageCount > 3)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   const uint32_t num_images = decoupled ?
++      CLAMP(pCreateInfo->minImageCount, 3u, WSI_METAL_MAX_IMAGES) : pCreateInfo->minImageCount;
++
++   VK_FROM_HANDLE(wsi_metal_swapchain, old_chain, pCreateInfo->oldSwapchain);
++   const bool defer_layer = decoupled || (old_chain && old_chain->presenter);
++   if (!defer_layer) {
++      result = wsi_metal_configure_layer(metal_surface->pLayer, wsi_device,
++                                         pCreateInfo, NULL, num_images);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ 
+    struct wsi_metal_swapchain *chain;
+    size_t size = sizeof(*chain) + num_images * sizeof(chain->images[0]);
+    chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+-   if (chain == NULL)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (chain == NULL) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail_timeline;
++   }
+ 
+    /* Software drivers cannot render to an MTLTexture as of now. Rendering to
+     * MTLTexture could be supported, but outside of the scope of adding a
+@@ -926,6 +1157,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    };
+    struct wsi_metal_image_params metal_params = {
+       .base.image_type = WSI_IMAGE_TYPE_METAL,
++      .decoupled = decoupled,
+    };
+    struct wsi_base_image_params *params = is_sw_driver ? &cpu_params.base : &metal_params.base;
+ 
+@@ -934,22 +1166,26 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    if (result != VK_SUCCESS)
+       goto fail_chain_alloc;
+ 
++   chain->base.present_ready_timeline = timeline;
+    chain->base.destroy = wsi_metal_swapchain_destroy;
+    chain->base.get_wsi_image = wsi_metal_swapchain_get_wsi_image;
+    chain->base.acquire_next_image = wsi_metal_swapchain_acquire_next_image;
+    chain->base.release_images = wsi_metal_swapchain_release_images;
+-   chain->base.set_present_mode = wsi_metal_swapchain_set_present_mode;
++   /* Only the mode configured at creation is compatible. A retired
++    * presenter must never reconfigure its successor's layer. */
++   if (!decoupled)
++      chain->base.set_present_mode = wsi_metal_swapchain_set_present_mode;
+    chain->base.queue_present = wsi_metal_swapchain_queue_present;
+    chain->base.wait_for_present = wsi_metal_swapchain_wait_for_present;
+    chain->base.wait_for_present2 = wsi_metal_swapchain_wait_for_present;
+    chain->base.set_hdr_metadata = wsi_metal_swapchain_set_hdr_metadata;
+-   chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
++   chain->base.present_mode = mode;
+    chain->base.image_count = num_images;
+    chain->extent = pCreateInfo->imageExtent;
+    chain->vk_format = pCreateInfo->imageFormat;
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+-   chain->opaque_composition = opaque_composition;
++   chain->opaque_composition = pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+ 
+    chain->present_info = wsi_metal_create_present_info();
+    if (chain->present_info == NULL) {
+@@ -957,41 +1193,30 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       goto fail_present_info;
+    }
+ 
+-   if (wsi_device->metal.get_mtl4_command_queue) {
+-      void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);
+-      if (mtl4_queue)
+-         wsi_metal_layer_make_queue_resident(metal_surface->pLayer, mtl4_queue);
+-   }
+-
+-   uint32_t created_image_count = 0;
+-   for (uint32_t i = 0; i < chain->base.image_count; i++) {
+-      result = wsi_metal_create_image(chain, &chain->base.image_info,
+-                                      &chain->images[i]);
+-      if (result != VK_SUCCESS)
+-         goto fail_init_images;
+-
+-      chain->images[i].drawable = NULL;
+-      created_image_count++;
++   result = wsi_metal_init_images(chain, event);
++   if (result != VK_SUCCESS) {
++      wsi_metal_release_present_info(chain->present_info);
++      goto fail_present_info;
+    }
+ 
+-   if (is_sw_driver)
+-      chain->blit_context = wsi_create_metal_layer_blit_context();
++   if (defer_layer)
++      chain->base.finish_create = wsi_metal_finish_create;
++   else
++      wsi_metal_make_queue_resident(chain);
+ 
+    *swapchain_out = &chain->base;
+ 
+    return VK_SUCCESS;
+ 
+-fail_init_images:
+-   for (uint32_t i = 0; i < created_image_count; i++)
+-      wsi_metal_destroy_image(chain, &chain->images[i]);
+-
+-   wsi_metal_release_present_info(chain->present_info);
+-
+ fail_present_info:
+    wsi_swapchain_finish(&chain->base);
++   timeline = VK_NULL_HANDLE;
+ 
+ fail_chain_alloc:
+    vk_free(pAllocator, chain);
++fail_timeline:
++   if (timeline != VK_NULL_HANDLE)
++      wsi_device->DestroySemaphore(device, timeline, pAllocator);
+ 
+    return result;
+ }
+@@ -1073,7 +1298,8 @@ wsi_metal_create_mem(const struct wsi_swapchain *chain,
+                      const struct wsi_image_info *info,
+                      struct wsi_image *image)
+ {
+-   assert(chain->blit.type == WSI_SWAPCHAIN_IMAGE_BLIT);
++   assert(chain->blit.type == WSI_SWAPCHAIN_IMAGE_BLIT ||
++          chain->blit.type == WSI_SWAPCHAIN_NO_BLIT);
+ 
+    const struct wsi_device *wsi = chain->wsi;
+ 
+@@ -1133,13 +1359,17 @@ wsi_metal_configure_image(const struct wsi_swapchain *chain,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+-      info->create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+-      info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
++   info->create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++   info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
++   info->select_image_memory_type = wsi_select_device_memory_type;
++   info->create_mem = wsi_metal_create_mem;
++   if (params->decoupled) {
++      /* The Metal presenter samples this image in a fragment shader. */
++      info->create.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
++      info->usage2.usage |= VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR;
++   } else {
+       info->wsi.blit_src = true;
+       info->finish_create = wsi_metal_allocate_command_buffer;
+-      info->select_image_memory_type = wsi_select_device_memory_type;
+-      info->create_mem = wsi_metal_create_mem;
+    }
+ 
+    return VK_SUCCESS;
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index f98fd1a..6db3227 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -24,7 +24,7 @@ wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
+                               bool enable_immediate);
+ 
+ VkResult
+-wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
++wsi_metal_layer_configure(const CAMetalLayer *metal_layer, void *device,
+    uint32_t width, uint32_t height, uint32_t image_count,
+    VkFormat format, VkColorSpaceKHR color_space,
+    bool enable_opaque, bool enable_immediate, bool framebuffer_only);
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 6308d70..66d8c10 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -6,6 +6,7 @@
+ 
+ #include "wsi_common_metal_layer.h"
+ 
++#include "util/macros.h"
+ #include "vk_format.h"
+ 
+ #import <QuartzCore/CAMetalLayer.h>
+@@ -139,11 +140,13 @@ void
+ wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
+                               bool enable_immediate)
+ {
+-   metal_layer.displaySyncEnabled = !enable_immediate;
++   @autoreleasepool {
++      metal_layer.displaySyncEnabled = !enable_immediate;
++   }
+ }
+ 
+ VkResult
+-wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
++wsi_metal_layer_configure(const CAMetalLayer *metal_layer, void *device,
+    uint32_t width, uint32_t height, uint32_t image_count,
+    VkFormat format, VkColorSpaceKHR color_space,
+    bool enable_opaque, bool enable_immediate, bool framebuffer_only)
+@@ -160,7 +163,9 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
+       if (result != VK_SUCCESS)
+          return result;
+ 
+-      if (metal_layer.device == nil)
++      if (device && metal_layer.device != (id<MTLDevice>)device)
++         metal_layer.device = (id<MTLDevice>)device;
++      else if (metal_layer.device == nil)
+          metal_layer.device = metal_layer.preferredDevice;
+ 
+       /* So acquire timeout works */
+@@ -279,7 +284,9 @@ wsi_metal_layer_acquire_drawable(const CAMetalLayer *metal_layer)
+ void
+ wsi_metal_release_drawable(CAMetalDrawable *drawable_ptr)
+ {
+-   [(id<CAMetalDrawable>)drawable_ptr release];
++   @autoreleasepool {
++      [(id<CAMetalDrawable>)drawable_ptr release];
++   }
+ }
+ 
+ void
+@@ -290,7 +297,9 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+    @autoreleasepool {
+       id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
+       [drawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
+-         presented_handler(present_info_ptr, present_id);
++         @autoreleasepool {
++            presented_handler(present_info_ptr, present_id);
++         }
+       }];
+    }
+ }
+@@ -317,11 +326,11 @@ wsi_create_metal_layer_blit_context()
+ void
+ wsi_destroy_metal_layer_blit_context(struct wsi_metal_layer_blit_context *context)
+ {
+-   [context->commandQueue release];
+-   [context->device release];
+-   context->device = nil;
+-   context->commandQueue = nil;
+-   free(context);
++   @autoreleasepool {
++      [context->commandQueue release];
++      [context->device release];
++      free(context);
++   }
+ }
+ 
+ void
+diff --git a/src/vulkan/wsi/wsi_common_metal_presenter.h b/src/vulkan/wsi/wsi_common_metal_presenter.h
+new file mode 100644
+index 0000000..7d2bb7b
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_common_metal_presenter.h
+@@ -0,0 +1,61 @@
++/*
++ * Copyright (c) 2026 Aleksandr Oreshkin
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef WSI_COMMON_METAL_PRESENTER_H
++#define WSI_COMMON_METAL_PRESENTER_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <vulkan/vulkan_core.h>
++#include <vulkan/vulkan_metal.h>
++
++#define WSI_METAL_MAX_IMAGES 8u
++
++struct wsi_metal_presenter;
++struct wsi_metal_present_info;
++
++void
++wsi_metal_release_present_info(struct wsi_metal_present_info *info);
++
++void
++wsi_metal_present_complete(void *present_info, uint64_t present_id);
++
++void
++wsi_metal_present_error(struct wsi_metal_present_info *info, VkResult error);
++
++VkResult
++wsi_metal_presenter_create(const CAMetalLayer *layer, void *device, void *event,
++                           bool opaque_composition, bool is_srgb, uint32_t image_count,
++                           void *const *textures,
++                           struct wsi_metal_present_info *present_info,
++                           struct wsi_metal_presenter **out);
++
++VkResult
++wsi_metal_presenter_acquire(struct wsi_metal_presenter *presenter,
++                            uint64_t timeout, uint32_t *index);
++
++void
++wsi_metal_presenter_release_images(struct wsi_metal_presenter *presenter,
++                                   uint32_t count, const uint32_t *indices);
++
++/* Consumes a present_info reference for every nonzero present_id, even
++ * when the swapchain has been retired. */
++VkResult
++wsi_metal_presenter_submit(struct wsi_metal_presenter *presenter, uint32_t index,
++                           uint64_t ready_serial, uint64_t present_id);
++
++void
++wsi_metal_presenter_pause(struct wsi_metal_presenter *presenter);
++
++void
++wsi_metal_presenter_resume(struct wsi_metal_presenter *presenter);
++
++void
++wsi_metal_presenter_retire(struct wsi_metal_presenter *presenter);
++
++void
++wsi_metal_presenter_destroy(struct wsi_metal_presenter *presenter);
++
++#endif
+diff --git a/src/vulkan/wsi/wsi_common_metal_presenter.m b/src/vulkan/wsi/wsi_common_metal_presenter.m
+new file mode 100644
+index 0000000..d6c63cb
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_common_metal_presenter.m
+@@ -0,0 +1,830 @@
++/*
++ * Copyright (c) 2026 Aleksandr Oreshkin
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "wsi_common_metal_presenter.h"
++
++#include "util/log.h"
++#include "util/macros.h"
++
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
++
++#include <assert.h>
++#include <dispatch/dispatch.h>
++#include <errno.h>
++#include <pthread.h>
++#include <pthread/qos.h>
++#include <stdlib.h>
++#include <time.h>
++
++enum slot_state {
++   FREE,
++   ACQUIRED,
++   SUBMITTED,
++   READY_LATEST,
++   PRESENTING,
++};
++
++struct metal_frame {
++   uint64_t ready_serial;
++   uint64_t present_id;
++};
++
++struct metal_slot {
++   enum slot_state state;
++   bool rendered;
++   struct metal_frame frame;
++};
++
++/* A drawable can be presented well after its source slot has been reused. */
++struct pending_present {
++   struct metal_frame frame;
++   bool completed;
++   bool blit_done;
++   struct pending_present *next;
++};
++
++/* The presenter keeps this state alive until all notifications have drained.
++ * Callbacks never retain the swapchain or the owner of the event and queues. */
++@interface MesaWSIMetalState : NSObject {
++@public
++   pthread_mutex_t mutex;
++   pthread_cond_t free_cond;
++   pthread_cond_t present_cond;
++   uint32_t image_count;
++   struct metal_slot slots[WSI_METAL_MAX_IMAGES];
++   uint32_t next_index;
++   int ready_slot;
++   unsigned retry_ms;
++   unsigned in_flight_renders;
++   unsigned in_flight_blits;
++   unsigned in_flight_presents;
++   bool initialized;
++   bool paused;
++   bool busy;
++   VkResult status;
++   struct pending_present *pending;
++   struct pending_present **pending_tail;
++   /* The swapchain holds a reference until all callbacks have drained. */
++   struct wsi_metal_present_info *present_info;
++}
++@end
++
++struct wsi_metal_presenter {
++   MesaWSIMetalState *state;
++   const CAMetalLayer *metal_layer;
++   id<MTLCommandQueue> queue;
++   id<MTLSharedEvent> render_event;
++   dispatch_queue_t listener_queue;
++   MTLSharedEventListener *listener;
++   id<MTLTexture> textures[WSI_METAL_MAX_IMAGES];
++   id<MTLLibrary> library;
++   NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pipelines;
++   id<MTLSamplerState> nearest;
++   id<MTLSamplerState> linear;
++   pthread_t present_thread;
++   bool started;
++};
++
++/* Darwin supports relative monotonic waits. Keep a single deadline across
++ * wakeups and saturate large finite Vulkan timeouts. */
++static uint64_t
++deadline_after(uint64_t timeout)
++{
++   uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++   return timeout > INT64_MAX - now ? INT64_MAX : now + timeout;
++}
++
++static int
++wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_t deadline)
++{
++   for (;;) {
++      uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++      if (now >= deadline)
++         return ETIMEDOUT;
++
++      uint64_t remaining = MIN2(deadline - now, 3600ull * 1000000000);
++      struct timespec relative = {
++         .tv_sec = remaining / 1000000000,
++         .tv_nsec = remaining % 1000000000,
++      };
++      int ret = pthread_cond_timedwait_relative_np(cond, mutex, &relative);
++      if (ret != ETIMEDOUT)
++         return ret;
++   }
++}
++
++static bool
++stopped(MesaWSIMetalState *state)
++{
++   return state->status != VK_SUCCESS;
++}
++
++static void
++stop_locked(MesaWSIMetalState *state, VkResult error)
++{
++   if (stopped(state))
++      return;
++
++   state->status = error;
++   wsi_metal_present_error(state->present_info, error);
++   pthread_cond_broadcast(&state->free_cond);
++   pthread_cond_broadcast(&state->present_cond);
++}
++
++static bool
++acquire_free_slot(MesaWSIMetalState *state, uint32_t *index)
++{
++   for (uint32_t i = 0; i < state->image_count; i++) {
++      uint32_t candidate = (state->next_index + i) % state->image_count;
++      if (state->slots[candidate].state == FREE) {
++         state->slots[candidate].state = ACQUIRED;
++         state->next_index = (candidate + 1) % state->image_count;
++         *index = candidate;
++         return true;
++      }
++   }
++   return false;
++}
++
++VkResult
++wsi_metal_presenter_acquire(struct wsi_metal_presenter *presenter,
++                            uint64_t timeout, uint32_t *index)
++{
++   @autoreleasepool {
++      MesaWSIMetalState *state = [presenter->state retain];
++      uint64_t deadline = 0;
++      VkResult result;
++
++      pthread_mutex_lock(&state->mutex);
++      for (;;) {
++         if (stopped(state)) {
++            result = state->status;
++            break;
++         }
++         if (acquire_free_slot(state, index)) {
++            result = VK_SUCCESS;
++            break;
++         }
++         if (!timeout) {
++            result = VK_NOT_READY;
++            break;
++         }
++
++         int ret;
++         if (timeout == UINT64_MAX) {
++            ret = pthread_cond_wait(&state->free_cond, &state->mutex);
++         } else {
++            if (!deadline)
++               deadline = deadline_after(timeout);
++            ret = wait_until(&state->free_cond, &state->mutex, deadline);
++         }
++         if (ret) {
++            result = ret == ETIMEDOUT ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
++            break;
++         }
++      }
++      pthread_mutex_unlock(&state->mutex);
++      [state release];
++      return result;
++   }
++}
++
++void
++wsi_metal_presenter_release_images(struct wsi_metal_presenter *presenter,
++                                   uint32_t count, const uint32_t *indices)
++{
++   @autoreleasepool {
++      MesaWSIMetalState *state = presenter->state;
++      pthread_mutex_lock(&state->mutex);
++      for (uint32_t i = 0; i < count; i++) {
++         struct metal_slot *slot = &state->slots[indices[i]];
++         assert(slot->state == ACQUIRED);
++         slot->state = FREE;
++      }
++      pthread_cond_broadcast(&state->free_cond);
++      pthread_mutex_unlock(&state->mutex);
++   }
++}
++
++static void
++discard_frame(MesaWSIMetalState *state, struct metal_frame frame)
++{
++   if (frame.present_id)
++      wsi_metal_release_present_info(state->present_info);
++}
++
++/* A single timeline signal may satisfy several notifications. Consume them
++ * in serial order even when Metal delivers a later notification first. */
++static int
++oldest_submission(MesaWSIMetalState *state)
++{
++   int oldest = -1;
++   for (uint32_t i = 0; i < state->image_count; i++) {
++      struct metal_slot *slot = &state->slots[i];
++      if (slot->state != SUBMITTED)
++         continue;
++      if (oldest == -1 || slot->frame.ready_serial < state->slots[oldest].frame.ready_serial)
++         oldest = i;
++   }
++   return oldest;
++}
++
++static void
++publish_frame(MesaWSIMetalState *state, uint32_t index)
++{
++   pthread_mutex_lock(&state->mutex);
++   assert(state->slots[index].state == SUBMITTED);
++   state->slots[index].rendered = true;
++   int next;
++   while ((next = oldest_submission(state)) != -1 && state->slots[next].rendered) {
++      struct metal_slot *slot = &state->slots[next];
++      if (stopped(state)) {
++         discard_frame(state, slot->frame);
++         slot->state = FREE;
++         continue;
++      }
++
++      if (state->ready_slot != -1) {
++         struct metal_slot *old = &state->slots[state->ready_slot];
++         /* Transfer the old reference if the replacement has no ID of its
++          * own. Neither case can advance the visible present ID here. */
++         if (slot->frame.present_id)
++            discard_frame(state, old->frame);
++         slot->frame.present_id = MAX2(old->frame.present_id, slot->frame.present_id);
++         old->state = FREE;
++      } else {
++         /* Replacing a ready frame must not interrupt drawable backoff. */
++         pthread_cond_signal(&state->present_cond);
++      }
++      slot->state = READY_LATEST;
++      state->ready_slot = next;
++   }
++   state->in_flight_renders--;
++   pthread_cond_broadcast(&state->free_cond);
++   pthread_mutex_unlock(&state->mutex);
++}
++
++VkResult
++wsi_metal_presenter_submit(struct wsi_metal_presenter *presenter, uint32_t index,
++                           uint64_t ready_serial, uint64_t present_id)
++{
++   @autoreleasepool {
++      MesaWSIMetalState *state = presenter->state;
++      pthread_mutex_lock(&state->mutex);
++      struct metal_slot *slot = &state->slots[index];
++      assert(slot->state == ACQUIRED);
++      slot->state = SUBMITTED;
++      slot->rendered = false;
++      slot->frame = (struct metal_frame){ready_serial, present_id};
++      state->in_flight_renders++;
++      VkResult result = state->status;
++      pthread_mutex_unlock(&state->mutex);
++
++      /* The GPU submission already happened, even if the chain was retired. */
++      [presenter->render_event notifyListener:presenter->listener
++                                      atValue:ready_serial
++                                        block:^(id<MTLSharedEvent> event, uint64_t value) {
++         @autoreleasepool {
++            (void)event;
++            (void)value;
++            publish_frame(state, index);
++         }
++      }];
++      return result;
++   }
++}
++
++/* Both callbacks can arrive out of order. Only remove a contiguous prefix,
++ * and serialize the ID updates under the same mutex as the list. */
++static void
++complete_pending(MesaWSIMetalState *state)
++{
++   while (state->pending && state->pending->completed && state->pending->blit_done) {
++      struct pending_present *head = state->pending;
++      state->pending = head->next;
++      if (!state->pending)
++         state->pending_tail = &state->pending;
++
++      if (stopped(state))
++         discard_frame(state, head->frame);
++      else if (head->frame.present_id)
++         wsi_metal_present_complete(state->present_info, head->frame.present_id);
++      free(head);
++   }
++}
++
++static void
++finish_present(MesaWSIMetalState *state, struct pending_present *pending)
++{
++   pthread_mutex_lock(&state->mutex);
++   pending->completed = true;
++   complete_pending(state);
++   pthread_mutex_unlock(&state->mutex);
++}
++
++/* Metal can drop an IMMEDIATE frame with a zero presentation time or
++ * discard its handler entirely. The command buffer reports GPU failures.
++ * Both blocks capture this object. Count the presentation until both blocks
++ * are released so their cleanup cannot run after the driver is unloaded. */
++@interface MesaWSIMetalNotification : NSObject {
++@public
++   MesaWSIMetalState *state;
++   struct pending_present *pending;
++   bool delivered;
++}
++@end
++
++@implementation MesaWSIMetalNotification
++- (void)dealloc
++{
++   @autoreleasepool {
++      if (!delivered)
++         finish_present(state, pending);
++   }
++   /* The presenter owns state until drain_callbacks returns. */
++   pthread_mutex_lock(&state->mutex);
++   state->in_flight_presents--;
++   pthread_cond_broadcast(&state->free_cond);
++   pthread_mutex_unlock(&state->mutex);
++   [super dealloc];
++}
++@end
++
++static MesaWSIMetalNotification *
++track_drawable(MesaWSIMetalState *state, id<CAMetalDrawable> drawable,
++               struct metal_frame frame)
++{
++   struct pending_present *pending = calloc(1, sizeof(*pending));
++   if (!pending)
++      return nil;
++
++   MesaWSIMetalNotification *notification = [[MesaWSIMetalNotification alloc] init];
++   if (!notification) {
++      free(pending);
++      return nil;
++   }
++   notification->state = state;
++   notification->pending = pending;
++   pending->frame = frame;
++
++   pthread_mutex_lock(&state->mutex);
++   *state->pending_tail = pending;
++   state->pending_tail = &pending->next;
++   state->in_flight_presents++;
++   pthread_mutex_unlock(&state->mutex);
++
++   [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
++      @autoreleasepool {
++         (void)presented;
++         notification->delivered = true;
++         finish_present(notification->state, notification->pending);
++      }
++   }];
++   return [notification autorelease];
++}
++
++static void
++finish_blit(MesaWSIMetalState *state, uint32_t index,
++            struct pending_present *pending, VkResult result)
++{
++   pthread_mutex_lock(&state->mutex);
++   assert(state->slots[index].state == PRESENTING);
++   if (result != VK_SUCCESS)
++      stop_locked(state, result);
++   if (pending) {
++      pending->blit_done = true;
++      complete_pending(state);
++   } else {
++      discard_frame(state, state->slots[index].frame);
++   }
++   state->slots[index].state = FREE;
++   state->in_flight_blits--;
++   pthread_cond_broadcast(&state->free_cond);
++   pthread_mutex_unlock(&state->mutex);
++}
++
++/* Composition is fixed for the lifetime of the presenter. */
++static id<MTLLibrary>
++new_library(id<MTLDevice> device, bool opaque)
++{
++   NSString *source = [NSString stringWithFormat:
++      @"#include <metal_stdlib>\n"
++       "using namespace metal;\n"
++       "struct Vertex { float4 position [[position]]; float2 uv; };\n"
++       "vertex Vertex fullscreen(uint i [[vertex_id]]) {\n"
++       "   float2 uv = float2((i << 1) & 2u, i & 2u);\n"
++       "   float2 pos = uv * float2(2, -2) + float2(-1, 1);\n"
++       "   return Vertex{float4(pos, 0, 1), uv};\n"
++       "}\n"
++       "float4 compose(float4 color) {\n"
++       "   %@\n"
++       "   return color;\n"
++       "}\n"
++       "fragment float4 copy_color_2d(Vertex in [[stage_in]],\n"
++       "                              texture2d<float> src [[texture(0)]],\n"
++       "                              sampler filter [[sampler(0)]]) {\n"
++       "   return compose(src.sample(filter, in.uv));\n"
++       "}\n"
++       "fragment float4 copy_color_2d_array(Vertex in [[stage_in]],\n"
++       "                                    texture2d_array<float> src [[texture(0)]],\n"
++       "                                    sampler filter [[sampler(0)]]) {\n"
++       "   return compose(src.sample(filter, in.uv, 0u));\n"
++       "}\n", opaque ? @"color.a = 1.0f;" : @""];
++
++   NSError *error = nil;
++   id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
++   if (!library)
++      mesa_loge("Metal presenter shader compilation failed: %s",
++                error ? error.localizedDescription.UTF8String : "unknown");
++   return library;
++}
++
++/* Only the presenter thread accesses this cache. A drawable's format can
++ * differ from the layer's format at swapchain creation. */
++static id<MTLRenderPipelineState>
++get_pipeline(struct wsi_metal_presenter *presenter, MTLPixelFormat format,
++             bool is_array)
++{
++   NSNumber *key = @((format << 1) | is_array);
++   id<MTLRenderPipelineState> pipeline = presenter->pipelines[key];
++   if (pipeline)
++      return pipeline;
++
++   id<MTLLibrary> library = presenter->library;
++   NSString *fragment = is_array ? @"copy_color_2d_array" : @"copy_color_2d";
++   MTLRenderPipelineDescriptor *desc = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
++   desc.vertexFunction = [[library newFunctionWithName:@"fullscreen"] autorelease];
++   desc.fragmentFunction = [[library newFunctionWithName:fragment] autorelease];
++   if (!desc.vertexFunction || !desc.fragmentFunction)
++      return nil;
++   desc.colorAttachments[0].pixelFormat = format;
++
++   NSError *error = nil;
++   pipeline = [library.device newRenderPipelineStateWithDescriptor:desc error:&error];
++   if (!pipeline) {
++      mesa_loge("Metal presenter pipeline creation failed: %s",
++                error ? error.localizedDescription.UTF8String : "unknown");
++      return nil;
++   }
++   presenter->pipelines[key] = [pipeline autorelease];
++   return pipeline;
++}
++
++static id<MTLSamplerState>
++new_sampler(id<MTLDevice> device, MTLSamplerMinMagFilter filter)
++{
++   MTLSamplerDescriptor *desc = [[MTLSamplerDescriptor alloc] init];
++   desc.minFilter = filter;
++   desc.magFilter = filter;
++   desc.sAddressMode = MTLSamplerAddressModeClampToEdge;
++   desc.tAddressMode = MTLSamplerAddressModeClampToEdge;
++   id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:desc];
++   [desc release];
++   return sampler;
++}
++
++static bool
++encode_blit(struct wsi_metal_presenter *presenter, id<MTLCommandBuffer> cmd,
++            id<MTLTexture> src, id<MTLTexture> dst)
++{
++   if (!dst)
++      return false;
++
++   bool is_array = src.textureType == MTLTextureType2DArray;
++   id<MTLRenderPipelineState> pipeline = get_pipeline(presenter, dst.pixelFormat, is_array);
++   if (!pipeline)
++      return false;
++
++   MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++   pass.colorAttachments[0].texture = dst;
++   pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++
++   id<MTLRenderCommandEncoder> encoder = [cmd renderCommandEncoderWithDescriptor:pass];
++   if (!encoder)
++      return false;
++
++   bool exact = src.width == dst.width && src.height == dst.height;
++   id<MTLSamplerState> sampler = exact ? presenter->nearest : presenter->linear;
++   [encoder setRenderPipelineState:pipeline];
++   [encoder setFragmentTexture:src atIndex:0];
++   [encoder setFragmentSamplerState:sampler atIndex:0];
++   [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++   [encoder endEncoding];
++   return true;
++}
++
++static void
++present_frame(struct wsi_metal_presenter *presenter, id<CAMetalDrawable> drawable,
++              uint32_t index, struct metal_frame frame)
++{
++   MesaWSIMetalState *state = presenter->state;
++   id<MTLTexture> src = presenter->textures[index];
++   id<MTLCommandBuffer> cmd = [presenter->queue commandBuffer];
++   if (!cmd) {
++      finish_blit(state, index, NULL, VK_ERROR_DEVICE_LOST);
++      return;
++   }
++
++   [cmd encodeWaitForEvent:presenter->render_event value:frame.ready_serial];
++   if (!encode_blit(presenter, cmd, src, drawable.texture)) {
++      finish_blit(state, index, NULL, VK_ERROR_DEVICE_LOST);
++      return;
++   }
++
++   MesaWSIMetalNotification *notification = track_drawable(state, drawable, frame);
++   if (!notification) {
++      finish_blit(state, index, NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return;
++   }
++
++   [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++      @autoreleasepool {
++         VkResult result = completed.status == MTLCommandBufferStatusError ?
++            VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++         finish_blit(notification->state, index, notification->pending, result);
++      }
++   }];
++   [cmd presentDrawable:drawable];
++   [cmd commit];
++}
++
++static bool
++wait_for_frame(MesaWSIMetalState *state)
++{
++   pthread_mutex_lock(&state->mutex);
++   while ((state->paused || state->ready_slot == -1) && !stopped(state))
++      pthread_cond_wait(&state->present_cond, &state->mutex);
++   bool running = !stopped(state);
++   state->busy = running;
++   pthread_mutex_unlock(&state->mutex);
++   return running;
++}
++
++static void
++present_latest(struct wsi_metal_presenter *presenter)
++{
++   MesaWSIMetalState *state = presenter->state;
++
++   /* Leave the slot replaceable throughout the potentially blocking call. */
++   id<CAMetalDrawable> drawable = [presenter->metal_layer nextDrawable];
++   pthread_mutex_lock(&state->mutex);
++   if (stopped(state) || state->paused || state->ready_slot == -1) {
++      pthread_mutex_unlock(&state->mutex);
++      return;
++   }
++   if (!drawable) {
++      uint64_t retry_at = deadline_after(state->retry_ms * 1000000ull);
++      state->retry_ms = MIN2(state->retry_ms * 2, 64u);
++      wait_until(&state->present_cond, &state->mutex, retry_at);
++      pthread_mutex_unlock(&state->mutex);
++      return;
++   }
++
++   uint32_t index = state->ready_slot;
++   struct metal_slot *slot = &state->slots[index];
++   assert(slot->state == READY_LATEST);
++   struct metal_frame frame = slot->frame;
++   state->retry_ms = 8;
++   slot->state = PRESENTING;
++   state->ready_slot = -1;
++   state->in_flight_blits++;
++   pthread_mutex_unlock(&state->mutex);
++
++   present_frame(presenter, drawable, index, frame);
++}
++
++static void *
++present_thread(void *data)
++{
++   struct wsi_metal_presenter *presenter = data;
++   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++   MesaWSIMetalState *state = presenter->state;
++   while (wait_for_frame(state)) {
++      @autoreleasepool {
++         present_latest(presenter);
++      }
++      pthread_mutex_lock(&state->mutex);
++      state->busy = false;
++      pthread_cond_broadcast(&state->free_cond);
++      pthread_mutex_unlock(&state->mutex);
++   }
++   return NULL;
++}
++
++void
++wsi_metal_presenter_pause(struct wsi_metal_presenter *presenter)
++{
++   @autoreleasepool {
++      MesaWSIMetalState *state = presenter->state;
++      pthread_mutex_lock(&state->mutex);
++      state->paused = true;
++      pthread_cond_signal(&state->present_cond);
++      /* Include nextDrawable and the release of its autoreleased result.
++       * Render notifications can still replace the ready image while paused. */
++      while (state->busy || state->in_flight_blits || state->in_flight_presents)
++         pthread_cond_wait(&state->free_cond, &state->mutex);
++      pthread_mutex_unlock(&state->mutex);
++   }
++}
++
++void
++wsi_metal_presenter_resume(struct wsi_metal_presenter *presenter)
++{
++   @autoreleasepool {
++      MesaWSIMetalState *state = presenter->state;
++      pthread_mutex_lock(&state->mutex);
++      state->paused = false;
++      pthread_cond_signal(&state->present_cond);
++      pthread_mutex_unlock(&state->mutex);
++   }
++}
++
++void
++wsi_metal_presenter_retire(struct wsi_metal_presenter *presenter)
++{
++   @autoreleasepool {
++      MesaWSIMetalState *state = presenter->state;
++      pthread_mutex_lock(&state->mutex);
++      stop_locked(state, VK_ERROR_OUT_OF_DATE_KHR);
++      if (state->ready_slot != -1) {
++         struct metal_slot *slot = &state->slots[state->ready_slot];
++         discard_frame(state, slot->frame);
++         slot->state = FREE;
++         state->ready_slot = -1;
++      }
++      pthread_mutex_unlock(&state->mutex);
++
++      if (presenter->started) {
++         pthread_join(presenter->present_thread, NULL);
++         presenter->started = false;
++      }
++   }
++}
++
++static void
++drain_callbacks(struct wsi_metal_presenter *presenter)
++{
++   MesaWSIMetalState *state = presenter->state;
++   /* A timeout here would allow dlclose while Metal still owns our blocks. */
++   pthread_mutex_lock(&state->mutex);
++   while (state->in_flight_renders || state->in_flight_blits || state->in_flight_presents)
++      pthread_cond_wait(&state->free_cond, &state->mutex);
++   assert(!state->pending);
++   pthread_mutex_unlock(&state->mutex);
++   dispatch_sync(presenter->listener_queue, ^{
++      @autoreleasepool {
++      }
++   });
++}
++
++static void
++free_presenter(struct wsi_metal_presenter *presenter)
++{
++   for (uint32_t i = 0; i < WSI_METAL_MAX_IMAGES; i++)
++      [presenter->textures[i] release];
++   [presenter->linear release];
++   [presenter->nearest release];
++   [presenter->pipelines release];
++   [presenter->library release];
++   [presenter->listener release];
++   if (presenter->listener_queue)
++      dispatch_release(presenter->listener_queue);
++   [presenter->render_event release];
++   [presenter->queue release];
++   [presenter->metal_layer release];
++   [presenter->state release];
++   free(presenter);
++}
++
++void
++wsi_metal_presenter_destroy(struct wsi_metal_presenter *presenter)
++{
++   @autoreleasepool {
++      wsi_metal_presenter_retire(presenter);
++      drain_callbacks(presenter);
++      free_presenter(presenter);
++   }
++}
++
++static bool
++init_metal_resources(struct wsi_metal_presenter *presenter, id<MTLDevice> device,
++                     bool opaque, bool is_srgb, void *const *textures)
++{
++   dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
++      DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++   presenter->listener_queue = dispatch_queue_create("org.mesa.wsi.metal.ready", attr);
++   if (!presenter->listener_queue)
++      return false;
++
++   presenter->listener = [[MTLSharedEventListener alloc]
++      initWithDispatchQueue:presenter->listener_queue];
++   presenter->queue = [device newCommandQueue];
++   presenter->library = new_library(device, opaque);
++   presenter->pipelines = [[NSMutableDictionary alloc] init];
++   presenter->nearest = new_sampler(device, MTLSamplerMinMagFilterNearest);
++   presenter->linear = new_sampler(device, MTLSamplerMinMagFilterLinear);
++   for (uint32_t i = 0; i < presenter->state->image_count; i++) {
++      id<MTLTexture> texture = (id<MTLTexture>)textures[i];
++      if (!texture || !(texture.usage & MTLTextureUsageShaderRead) ||
++          (texture.textureType != MTLTextureType2D &&
++           texture.textureType != MTLTextureType2DArray))
++         return false;
++
++      /* Mutable and storage images may have linear backing. Decode sRGB
++       * when sampling before the drawable encodes it again on write. */
++      MTLPixelFormat format = texture.pixelFormat;
++      if (is_srgb && (format == MTLPixelFormatBGRA8Unorm ||
++                      format == MTLPixelFormatRGBA8Unorm)) {
++         if (!(texture.usage & MTLTextureUsagePixelFormatView))
++            return false;
++         MTLPixelFormat view_format = format == MTLPixelFormatBGRA8Unorm ?
++            MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm_sRGB;
++         presenter->textures[i] = [texture newTextureViewWithPixelFormat:view_format];
++         if (!presenter->textures[i])
++            return false;
++      } else {
++         presenter->textures[i] = [texture retain];
++      }
++   }
++
++   return presenter->listener && presenter->queue && presenter->library &&
++          presenter->pipelines && presenter->nearest && presenter->linear;
++}
++
++VkResult
++wsi_metal_presenter_create(const CAMetalLayer *layer, void *device, void *event,
++                           bool opaque_composition, bool is_srgb, uint32_t image_count,
++                           void *const *textures,
++                           struct wsi_metal_present_info *present_info,
++                           struct wsi_metal_presenter **out)
++{
++   assert(image_count && image_count <= WSI_METAL_MAX_IMAGES);
++   @autoreleasepool {
++      struct wsi_metal_presenter *presenter = calloc(1, sizeof(*presenter));
++      if (!presenter)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++      presenter->state = [[MesaWSIMetalState alloc] init];
++      if (!presenter->state) {
++         free(presenter);
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      presenter->state->image_count = image_count;
++      presenter->state->present_info = present_info;
++      presenter->metal_layer = [layer retain];
++      presenter->render_event = [(id<MTLSharedEvent>)event retain];
++      if (!init_metal_resources(presenter, (id<MTLDevice>)device,
++                                opaque_composition, is_srgb, textures) ||
++          pthread_create(&presenter->present_thread, NULL, present_thread, presenter)) {
++         free_presenter(presenter);
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
++      presenter->started = true;
++      *out = presenter;
++      return VK_SUCCESS;
++   }
++}
++
++@implementation MesaWSIMetalState
++- (instancetype)init
++{
++   self = [super init];
++   if (!self)
++      return nil;
++
++   if (pthread_mutex_init(&mutex, NULL))
++      goto fail;
++   if (pthread_cond_init(&free_cond, NULL))
++      goto fail_mutex;
++   if (pthread_cond_init(&present_cond, NULL))
++      goto fail_free_cond;
++
++   pending_tail = &pending;
++   initialized = true;
++   ready_slot = -1;
++   retry_ms = 8;
++   return self;
++
++fail_free_cond:
++   pthread_cond_destroy(&free_cond);
++fail_mutex:
++   pthread_mutex_destroy(&mutex);
++fail:
++   [self release];
++   return nil;
++}
++
++- (void)dealloc
++{
++   if (initialized) {
++      pthread_cond_destroy(&present_cond);
++      pthread_cond_destroy(&free_cond);
++      pthread_mutex_destroy(&mutex);
++   }
++   [super dealloc];
++}
++@end
+-- 
+2.56.1
+

@@ -27,7 +27,7 @@ git checkout --detach "$pin"
 
 for patch in \
     "$here/patches/0001-mvk-preserve-dropped-presentedTime-zero.patch" \
-    "$here/patches/0002-mvk-add-decoupled-async-presenter-for-immediate-and-mailbox.patch"
+    "$here/patches/0002-mvk-add-decoupled-async-presenter-for-immediate.patch"
 do
     git apply --check --whitespace=error-all "$patch"
     git apply --whitespace=error-all "$patch"

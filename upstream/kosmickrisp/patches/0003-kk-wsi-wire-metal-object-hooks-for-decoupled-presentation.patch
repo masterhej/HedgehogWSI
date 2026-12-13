@@ -1,0 +1,78 @@
+From 1b4e14ae48a189483677ca9d798eef3c1e72fdcc Mon Sep 17 00:00:00 2001
+From: Aleksandr Oreshkin <alex@oreshkin.org>
+Date: Sun, 13 Dec 2026 03:20:52 -0800
+Subject: [PATCH 3/3] kk/wsi: wire Metal object hooks for decoupled
+ presentation
+
+Provide kk_get_mtl_device, kk_get_image_mtl_texture, and
+kk_get_semaphore_mtl_shared_event (with null sync guard) on wsi_device so
+KosmicKrisp can opt into MESA_VK_WSI_METAL_DECOUPLED=true for IMMEDIATE
+swapchains.
+
+Signed-off-by: Aleksandr Oreshkin <alex@oreshkin.org>
+Generated-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_wsi.c | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index d863766..4603c59 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -12,6 +12,8 @@
+ #include "kk_entrypoints.h"
+ #include "kk_image.h"
+ #include "kk_instance.h"
++#include "kk_sync.h"
++#include "vk_semaphore.h"
+ #include "wsi_common.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -90,6 +92,34 @@ kk_encode_drawable_present(VkCommandBuffer vk_cmd, void *drawable)
+    cmd->drawable = drawable;
+ }
+ 
++static void *
++kk_get_mtl_device(VkDevice device)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   return dev->mtl_handle;
++}
++
++static void *
++kk_get_image_mtl_texture(VkImage vk_image)
++{
++   VK_FROM_HANDLE(kk_image, image, vk_image);
++   assert(image->plane_count == 1);
++   return image->planes[0].mtl_handle;
++}
++
++static void *
++kk_get_semaphore_mtl_shared_event(VkSemaphore semaphore)
++{
++   VK_FROM_HANDLE(vk_semaphore, sem, semaphore);
++   struct vk_sync *sync = vk_semaphore_get_active_sync(sem);
++   if (!sync || sync->type != &kk_sync_type)
++      return NULL;
++
++   struct kk_sync_timeline *timeline =
++      container_of(sync, struct kk_sync_timeline, base);
++   return timeline->mtl_handle;
++}
++
+ static void *
+ kk_get_mtl4_command_queue(VkDevice device)
+ {
+@@ -126,6 +156,9 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   wsi->metal.get_mtl_device = kk_get_mtl_device;
++   wsi->metal.get_image_mtl_texture = kk_get_image_mtl_texture;
++   wsi->metal.get_semaphore_mtl_shared_event = kk_get_semaphore_mtl_shared_event;
+    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+-- 
+2.56.1
+

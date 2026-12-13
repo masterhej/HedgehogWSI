@@ -121,10 +121,10 @@ Full raw methodology, sweep tables, and BuildLab run IDs live in:
 | `include/hedgehogwsi/`, `src/` | **`libhedgehog`** standalone C11 SDK (`hwsi_pacer.h`, `hwsi_presenter.h`, `hwsi_input.h`) with native Metal 3 async presenter and macOS raw-input/QoS helpers. |
 | `src/layer/` | **`VK_LAYER_HEDGEHOG_macos_latency`** explicit Vulkan layer for non-invasive per-stage stall attribution (`acquire` / `submit` / `present`), closed-loop pacing, and optional `VK_AMD_anti_lag` pre-input sleep. |
 | `bench/` | **`hedgehogwsi-bench`** standalone Vulkan + SDL3 WSI benchmark and confounder sweep with JSON telemetry. |
-| `upstream/moltenvk/` | Reviewable `git format-patch` commits against MoltenVK `5189f8de86` (`MVK_CONFIG_DECOUPLED_PRESENTATION=1` + `presentedTime == 0.0` fix) and arm64 build script. |
-| `upstream/kosmickrisp/` | Reviewable `git format-patch` against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=1` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
-| `upstream/sdl3/` | Reviewable `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
-| `tests/`, `tools/` | Unit/integration test suite (`ctest`) and reproducible Apple M4 benchmark runners. |
+| `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and arm64 build script. |
+| `upstream/kosmickrisp/` | Audited 3-commit bisectable `git format-patch` series against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=true` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
+| `upstream/sdl3/` | Local DCO-signed `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
+| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), and reproducible M4 benchmark runners. |
 | `docs/`, `benchmarks/` | Architecture guide, benchmark methodology, upstream roadmap, infographic asset, and M4 hardware reports. |
 
 ---
@@ -167,10 +167,10 @@ Omit `MVK_CONFIG_DECOUPLED_PRESENTATION` or set it to `0` for 100% stock MoltenV
 ./upstream/kosmickrisp/build_kosmickrisp_macos.sh
 
 VK_DRIVER_FILES="$PWD/out/kosmickrisp-build/HedgehogKosmicKrisp_icd.json" \
-MESA_VK_WSI_METAL_DECOUPLED=1 \
+MESA_VK_WSI_METAL_DECOUPLED=true \
   ./your_vulkan_app
 ```
-Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `0` for 100% stock Mesa KosmicKrisp behavior. See [`upstream/kosmickrisp/README.md`](upstream/kosmickrisp/README.md) and [`upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md`](upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md).
+Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `false` for 100% stock Mesa KosmicKrisp behavior. See [`upstream/kosmickrisp/README.md`](upstream/kosmickrisp/README.md) and [`upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md`](upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md).
 
 ---
 

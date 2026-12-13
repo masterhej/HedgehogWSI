@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: HedgehogWSI Contributors <hedgehogwsi@users.noreply.github.com>
+From: Aleksandr Oreshkin <alex@oreshkin.org>
 Date: Sat, 12 Dec 2026 00:00:00 +0000
 Subject: [PATCH 3/3] macos: Add opt-in interactive QoS hint for SDL threads
 
@@ -11,6 +11,7 @@ path. Darwin can reject QoS requests with EPERM after a scheduler
 change. Preserve the existing path for explicit rr or fifo policies
 and for current when the thread already uses a fixed policy.
 Capture errno immediately if the QoS request fails.
+Signed-off-by: Aleksandr Oreshkin <alex@oreshkin.org>
 ---
  include/SDL3/SDL_hints.h           |   23 +++++++++++++++++++++++
  src/thread/pthread/SDL_systhread.c |   27 +++++++++++++++++++++++++++
