@@ -122,9 +122,10 @@ Full raw methodology, sweep tables, and BuildLab run IDs live in:
 | `src/layer/` | **`VK_LAYER_HEDGEHOG_macos_latency`** explicit Vulkan layer for non-invasive per-stage stall attribution (`acquire` / `submit` / `present`), closed-loop pacing, and optional `VK_AMD_anti_lag` pre-input sleep. |
 | `bench/` | **`hedgehogwsi-bench`** standalone Vulkan + SDL3 WSI benchmark and confounder sweep with JSON telemetry. |
 | `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and `arm64`/`x86_64`/`universal` build script. |
+| `upstream/dxmt/` | Local audited `git format-patch` series for DXMT v0.72 (`3d8d2aa`, D3D10/11 CrossOver 26.3 ABI) and HEAD (`f9bff57`, D3D11 + D3D12), plus a reproducible x64/x32 native Windows PE build script. |
 | `upstream/kosmickrisp/` | Audited 3-commit bisectable `git format-patch` series against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=true` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
 | `upstream/sdl3/` | Local DCO-signed `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
-| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone Windows x64 D3D11/Vulkan A/B benchmarks (`win_d3d11_bench.cpp`, `win_vk_bench.cpp`). |
+| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone Windows x64/x86 D3D9/D3D11/Vulkan A/B benchmarks (`win_d3d9_bench.cpp`, `win_d3d11_bench.cpp`, `win_vk_bench.cpp`). |
 | `docs/`, `benchmarks/` | Architecture guide, benchmark methodology, upstream roadmap, infographic asset, and M4 hardware reports. |
 
 ---
@@ -152,7 +153,7 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
   ./your_vulkan_app
 ```
 
-### 4. Build & Use Drop-In Patched `libMoltenVK.dylib` (Apple Silicon macOS & CrossOver 26+)
+### 4. Build & Use Drop-In Patched `libMoltenVK.dylib` + DXMT (Apple Silicon macOS & CrossOver 26+)
 ```bash
 # Native arm64 or universal (arm64 + x86_64 for Rosetta 2 / CrossOver 26+)
 ./upstream/moltenvk/build_moltenvk_macos.sh --arch universal --deployment-target 13.0
@@ -163,11 +164,29 @@ MVK_CONFIG_DECOUPLED_PRESENTATION=1 \
 ```
 For **CodeWeavers CrossOver 26+** bottles (zero edits to `/Applications/CrossOver.app`):
 ```bash
-./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" --dylib out/moltenvk-build/libMoltenVK.dylib
+# Native Windows Vulkan; add --dx9 for DirectX 9/9Ex through WineD3D Vulkan
+./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" \
+  --backend moltenvk --dylib out/moltenvk-build/libMoltenVK.dylib
+
+# DirectX 10/11 through patched DXMT (x64 shown; use --arch x32 for WoW64)
+./upstream/dxmt/build_dxmt_macos.sh --arch both
+./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" \
+  --backend dxmt-async --dxmt-dir out/dxmt-build --arch x64 --game-dir "$GAME_DIR"
+
 # Revert cleanly at any time:
 ./tools/crossover/apply_crossover.sh --revert --bottle "MyBottle"
 ```
-Verified on Apple M4 + CrossOver 26.3.0 (Rosetta 2): Native Windows Vulkan jumps from `119.5 FPS` to **`5,913.7 FPS`** (`SingleQueue`) / **`7,883.0 FPS`** (`MTLEvent`), and D3D11 via `DXVK-macOS` jumps from `119.0 FPS` to **`3,380.4 FPS`** while `FIFO` remains untouched (`119.3-119.8 FPS`). Omit `MVK_CONFIG_DECOUPLED_PRESENTATION` or set it to `0` for 100% stock MoltenVK behavior. See [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md) and [`tools/crossover/README.md`](tools/crossover/README.md).
+
+Verified compact CrossOver 26.3.0 Apple M4 matrix (1280x720, Rosetta 2, uncapped rows use stock/control -> opt-in presenter):
+
+| API / translation path | Verified result | Scope |
+| --- | --- | --- |
+| **DirectX 9/9Ex** through WineD3D Vulkan + patched MoltenVK 1.4.3 | x64 D3D9 `119.25 -> 5,063.18 FPS` (42.5x); x64 D3D9Ex `118.73 -> 4,575.68 FPS` (38.5x); x86 WoW64 `119.12 -> 5,307.46 FPS` (44.6x) | Zero extra Windows PE DLLs; `SyncInterval=1` untouched at `119.53 FPS` |
+| **DirectX 10/11** through patched DXMT v0.72 async | x64 default `lat=3` `119.94 -> 757.21 FPS` (6.31x); `lat=8` `1,794.48 FPS` (14.96x); x86 WoW64 `119.74 -> 461.91 FPS` (3.86x) | `46/46` serial checks, `6/6` resizes, mode switch passed; `SyncInterval=1` untouched at `119.28 FPS` |
+| **DirectX 10/11** through DXVK-macOS + patched MoltenVK 1.4.3 | `119.0 -> 3,380.4 FPS` | `SyncInterval=1` FIFO path remains `119.3 FPS` |
+| **DirectX 12** through patched DXMT HEAD | D3D11 + D3D12 patch coverage at upstream pin `f9bff574266e135291e00099de2268738b1f72ce` | Architecture/review series only; no live D3D12 performance number is claimed |
+
+Native Windows Vulkan in the same verified CrossOver environment jumps from `119.5 FPS` to **`5,913.7 FPS`** (`SingleQueue`) / **`7,883.0 FPS`** (`MTLEvent`). Omit `MVK_CONFIG_DECOUPLED_PRESENTATION`/`DXMT_ASYNC_PRESENT` or set them to `0` for stock synchronous behavior. See [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md), [`upstream/dxmt/README.md`](upstream/dxmt/README.md), and [`tools/crossover/README.md`](tools/crossover/README.md).
 
 ### 5. Build & Use Drop-In Patched `libvulkan_kosmickrisp.dylib` (Apple Silicon macOS 26+ / Metal 4 SDK)
 ```bash
@@ -183,7 +202,8 @@ Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `false` for 100% stock Mesa Kosm
 
 ## Further Technical Documentation
 
-- [`tools/crossover/README.md`](tools/crossover/README.md): Non-destructive CrossOver 26+ bottle integration, DXVK-macOS setup, and verified M4 CrossOver A/B benchmarks
+- [`tools/crossover/README.md`](tools/crossover/README.md): Non-destructive CrossOver 26+ bottle integration, DirectX 9/10/11 backend setup, DXVK-macOS setup, and verified M4 CrossOver A/B benchmarks
+- [`upstream/dxmt/README.md`](upstream/dxmt/README.md): DXMT v0.72 and HEAD asynchronous latest-completed-frame presenter patches, reproducible macOS build, and verified D3D10/11 results
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): Internal design of the decoupled presenter, JIT pacer, raw input, and Vulkan layer
 - [`docs/BENCHMARK_METHODOLOGY.md`](docs/BENCHMARK_METHODOLOGY.md): Phase 0 confounder controls and measurement protocol
 - [`docs/UPSTREAM_ROADMAP.md`](docs/UPSTREAM_ROADMAP.md): MoltenVK, Mesa KosmicKrisp, and SDL3 upstreaming plan
@@ -198,4 +218,4 @@ Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `false` for 100% stock Mesa Kosm
 - **Organization / Web:** **[CYBERFRACTURE.COM](https://cyberfracture.com)**
 - **License:** **[MIT License](LICENSE)** (Copyright (c) 2026 Aleksandr Oreshkin / CYBERFRACTURE.COM)
 
-External upstream projects referenced under `upstream/` (MoltenVK, Mesa / KosmicKrisp, SDL3) and third-party benchmark suites remain the property of their respective authors under their own licenses.
+External upstream projects referenced under `upstream/` (MoltenVK, DXMT, Mesa / KosmicKrisp, SDL3) and third-party benchmark suites remain the property of their respective authors under their own licenses.

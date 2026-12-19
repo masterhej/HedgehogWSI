@@ -43,6 +43,10 @@ struct Options {
     int flip_model = 1;
     int fill_passes = 1;
     int max_frame_latency = 0;
+    int waitable = 0;
+    int resize_stress = 0;
+    int mode_switch = 0;
+    int verify_serial = 0;
     std::string json_path;
     bool show_help = false;
 };
@@ -52,6 +56,10 @@ struct alignas(16) ShaderParams {
     float pass_idx;
     float width;
     float height;
+    float serial_r;
+    float serial_g;
+    float serial_b;
+    float serial_enable;
 };
 
 struct D3D11Ctx {
@@ -63,12 +71,18 @@ struct D3D11Ctx {
     ID3D11DeviceContext *context = nullptr;
     IDXGISwapChain *swapchain = nullptr;
     ID3D11RenderTargetView *rtv = nullptr;
+    ID3D11Texture2D *staging_1x1 = nullptr;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
     ID3D11Buffer *cbuf = nullptr;
     ID3D11RasterizerState *rs = nullptr;
+    HANDLE waitable_handle = nullptr;
+    UINT swapchain_flags = 0u;
+    int cur_width = 0;
+    int cur_height = 0;
     bool tearing_supported = false;
     bool tearing_used = false;
+    bool waitable_used = false;
     std::string adapter_description;
 };
 
@@ -86,6 +100,20 @@ struct Summary {
     double low1_fps = 0.0;
     MetricStats frame;
     MetricStats present;
+    int resize_count = 0;
+    double mode_switch_sync1_fps = 0.0;
+    int serial_checks = 0;
+    int serial_mismatches = 0;
+};
+
+struct ModeSwitchState {
+    bool enabled = false;
+    bool active = false;
+    bool done = false;
+    int64_t trigger_qpc = 0;
+    int64_t start_qpc = 0;
+    int frames = 0;
+    double fps = 0.0;
 };
 
 template <typename T>
@@ -108,7 +136,11 @@ void print_usage() {
         "  --format bgra8|rgba16f|rgb10a2 Backbuffer DXGI format (default: bgra8)\n"
         "  --flip-model 0|1              1=FLIP_DISCARD(+ALLOW_TEARING), 0=DISCARD (default: 1)\n"
         "  --fill-passes N               Fullscreen triangle passes per frame (default: 1)\n"
-        "  --max-frame-latency N         IDXGIDevice1::SetMaximumFrameLatency if >0 (default: 0)\n"
+        "  --max-frame-latency N         IDXGIDevice1/SwapChain2 max frame latency if >0 (default: 0)\n"
+        "  --waitable 0|1                Use DXGI waitable swapchain (requires --flip-model 1, default: 0)\n"
+        "  --resize-stress N             Perform N mid-run ResizeBuffers cycles (default: 0)\n"
+        "  --mode-switch 0|1             Run 30-frame SyncInterval=1 segment mid-run (default: 0)\n"
+        "  --verify-serial 0|1           Verify frame-serial BGRA8 readback every 30th frame (default: 0)\n"
         "  --json <path>                 Write JSON summary to file in addition to stdout\n");
 }
 
@@ -162,6 +194,10 @@ bool apply_int_option(Options *opt, const char *key, const char *val, bool *matc
     if (std::strcmp(key, "--flip-model") == 0) return parse_int(val, &opt->flip_model);
     if (std::strcmp(key, "--fill-passes") == 0) return parse_int(val, &opt->fill_passes);
     if (std::strcmp(key, "--max-frame-latency") == 0) return parse_int(val, &opt->max_frame_latency);
+    if (std::strcmp(key, "--waitable") == 0) return parse_int(val, &opt->waitable);
+    if (std::strcmp(key, "--resize-stress") == 0) return parse_int(val, &opt->resize_stress);
+    if (std::strcmp(key, "--mode-switch") == 0) return parse_int(val, &opt->mode_switch);
+    if (std::strcmp(key, "--verify-serial") == 0) return parse_int(val, &opt->verify_serial);
     *matched = false;
     return true;
 }
@@ -191,9 +227,26 @@ bool valid_size_and_time(const Options &opt) {
     return true;
 }
 
+bool is_bool_flag(int v) {
+    return v == 0 || v == 1;
+}
+
+bool valid_stress_options(const Options &opt) {
+    if (!is_bool_flag(opt.waitable) || !is_bool_flag(opt.mode_switch) ||
+        !is_bool_flag(opt.verify_serial)) {
+        return false;
+    }
+    if (opt.waitable != 0 && opt.flip_model == 0) return false;
+    if (opt.resize_stress < 0 || opt.resize_stress > 10000) return false;
+    if (opt.verify_serial != 0 && (opt.format != "bgra8" || opt.width < 16 || opt.height < 16)) {
+        return false;
+    }
+    return true;
+}
+
 bool validate_options(const Options &opt) {
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
-    if (!valid_size_and_time(opt)) return false;
+    if (!valid_size_and_time(opt) || !valid_stress_options(opt)) return false;
     if (opt.sync_interval != 0 && opt.sync_interval != 1) return false;
     if (opt.flip_model != 0 && opt.flip_model != 1) return false;
     if (opt.fill_passes < 1 || opt.fill_passes > 1024) return false;
@@ -331,6 +384,33 @@ bool init_device(D3D11Ctx *ctx, const Options &opt) {
     return true;
 }
 
+bool setup_waitable_swapchain(D3D11Ctx *ctx, IDXGISwapChain1 *sc1, const Options &opt) {
+    IDXGISwapChain2 *sc2 = nullptr;
+    HRESULT hr = sc1->QueryInterface(IID_PPV_ARGS(&sc2));
+    if (FAILED(hr) || sc2 == nullptr) {
+        std::fprintf(stderr, "IDXGISwapChain2 unavailable for waitable swapchain: 0x%08lx\n",
+                     static_cast<unsigned long>(hr));
+        return false;
+    }
+    if (opt.max_frame_latency > 0) {
+        hr = sc2->SetMaximumFrameLatency(static_cast<UINT>(opt.max_frame_latency));
+        if (FAILED(hr)) {
+            std::fprintf(stderr, "IDXGISwapChain2::SetMaximumFrameLatency failed: 0x%08lx\n",
+                         static_cast<unsigned long>(hr));
+            safe_release(sc2);
+            return false;
+        }
+    }
+    ctx->waitable_handle = sc2->GetFrameLatencyWaitableObject();
+    safe_release(sc2);
+    if (ctx->waitable_handle == nullptr) {
+        std::fprintf(stderr, "GetFrameLatencyWaitableObject returned null.\n");
+        return false;
+    }
+    ctx->waitable_used = true;
+    return true;
+}
+
 bool create_flip_swapchain(D3D11Ctx *ctx, const Options &opt, DXGI_FORMAT fmt) {
     IDXGIFactory2 *factory2 = nullptr;
     HRESULT hr = ctx->factory1->QueryInterface(IID_PPV_ARGS(&factory2));
@@ -338,6 +418,8 @@ bool create_flip_swapchain(D3D11Ctx *ctx, const Options &opt, DXGI_FORMAT fmt) {
         std::fprintf(stderr, "IDXGIFactory2 unavailable for flip model.\n");
         return false;
     }
+    const UINT waitable_flag =
+        (opt.waitable != 0) ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = static_cast<UINT>(opt.width);
     desc.Height = static_cast<UINT>(opt.height);
@@ -348,12 +430,12 @@ bool create_flip_swapchain(D3D11Ctx *ctx, const Options &opt, DXGI_FORMAT fmt) {
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    desc.Flags = ctx->tearing_supported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+    desc.Flags = waitable_flag | (ctx->tearing_supported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
 
     IDXGISwapChain1 *sc1 = nullptr;
     hr = factory2->CreateSwapChainForHwnd(ctx->device, ctx->hwnd, &desc, nullptr, nullptr, &sc1);
-    if (FAILED(hr) && desc.Flags != 0u) {
-        desc.Flags = 0u;
+    if (FAILED(hr) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u) {
+        desc.Flags = waitable_flag;
         hr = factory2->CreateSwapChainForHwnd(ctx->device, ctx->hwnd, &desc, nullptr, nullptr, &sc1);
     }
     safe_release(factory2);
@@ -363,7 +445,11 @@ bool create_flip_swapchain(D3D11Ctx *ctx, const Options &opt, DXGI_FORMAT fmt) {
         return false;
     }
     ctx->swapchain = sc1;
+    ctx->swapchain_flags = desc.Flags;
     ctx->tearing_used = (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u;
+    if (opt.waitable != 0 && !setup_waitable_swapchain(ctx, sc1, opt)) {
+        return false;
+    }
     return true;
 }
 
@@ -385,21 +471,12 @@ bool create_discard_swapchain(D3D11Ctx *ctx, const Options &opt, DXGI_FORMAT fmt
                      static_cast<unsigned long>(hr));
         return false;
     }
+    ctx->swapchain_flags = 0u;
     ctx->tearing_used = false;
     return true;
 }
 
-bool init_swapchain_and_rtv(D3D11Ctx *ctx, const Options &opt) {
-    DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
-    parse_format(opt.format, &fmt);
-    const bool ok = (opt.flip_model != 0)
-                        ? create_flip_swapchain(ctx, opt, fmt)
-                        : create_discard_swapchain(ctx, opt, fmt);
-    if (!ok) {
-        return false;
-    }
-    ctx->factory1->MakeWindowAssociation(ctx->hwnd, DXGI_MWA_NO_ALT_ENTER);
-
+bool create_backbuffer_rtv(D3D11Ctx *ctx) {
     ID3D11Texture2D *backbuf = nullptr;
     HRESULT hr = ctx->swapchain->GetBuffer(0, IID_PPV_ARGS(&backbuf));
     if (FAILED(hr) || backbuf == nullptr) {
@@ -412,6 +489,41 @@ bool init_swapchain_and_rtv(D3D11Ctx *ctx, const Options &opt) {
         std::fprintf(stderr, "CreateRenderTargetView failed: 0x%08lx\n", static_cast<unsigned long>(hr));
         return false;
     }
+    return true;
+}
+
+bool init_swapchain_and_rtv(D3D11Ctx *ctx, const Options &opt) {
+    DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+    parse_format(opt.format, &fmt);
+    const bool ok = (opt.flip_model != 0)
+                        ? create_flip_swapchain(ctx, opt, fmt)
+                        : create_discard_swapchain(ctx, opt, fmt);
+    if (!ok) {
+        return false;
+    }
+    ctx->cur_width = opt.width;
+    ctx->cur_height = opt.height;
+    ctx->factory1->MakeWindowAssociation(ctx->hwnd, DXGI_MWA_NO_ALT_ENTER);
+    return create_backbuffer_rtv(ctx);
+}
+
+bool resize_swapchain(D3D11Ctx *ctx, int new_w, int new_h) {
+    ctx->context->OMSetRenderTargets(0, nullptr, nullptr);
+    safe_release(ctx->rtv);
+    ctx->context->Flush();
+    const HRESULT hr = ctx->swapchain->ResizeBuffers(
+        0, static_cast<UINT>(new_w), static_cast<UINT>(new_h),
+        DXGI_FORMAT_UNKNOWN, ctx->swapchain_flags);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "IDXGISwapChain::ResizeBuffers(%dx%d) failed: 0x%08lx\n",
+                     new_w, new_h, static_cast<unsigned long>(hr));
+        return false;
+    }
+    if (!create_backbuffer_rtv(ctx)) {
+        return false;
+    }
+    ctx->cur_width = new_w;
+    ctx->cur_height = new_h;
     return true;
 }
 
@@ -433,7 +545,24 @@ bool compile_hlsl(const char *src, const char *entry, const char *target, ID3DBl
     return true;
 }
 
-bool init_pipeline(D3D11Ctx *ctx) {
+bool init_staging_texture(D3D11Ctx *ctx) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 1;
+    td.Height = 1;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ctx->device->CreateTexture2D(&td, nullptr, &ctx->staging_1x1))) {
+        std::fprintf(stderr, "CreateTexture2D(staging_1x1) failed.\n");
+        return false;
+    }
+    return true;
+}
+
+bool init_pipeline(D3D11Ctx *ctx, const Options &opt) {
     static const char kVsSrc[] =
         "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
         "VSOut main(uint id : SV_VertexID) {\n"
@@ -446,8 +575,12 @@ bool init_pipeline(D3D11Ctx *ctx) {
     static const char kPsSrc[] =
         "cbuffer Params : register(b0) {\n"
         "  float time_s; float pass_idx; float width; float height;\n"
+        "  float serial_r; float serial_g; float serial_b; float serial_enable;\n"
         "};\n"
         "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
+        "  if (serial_enable > 0.5 && pos.x < 16.0 && pos.y < 16.0) {\n"
+        "    return float4(serial_r, serial_g, serial_b, 1.0);\n"
+        "  }\n"
         "  float t = time_s + pass_idx * 0.17;\n"
         "  float r = 0.5 + 0.5 * sin(uv.x * 12.0 + t * 2.5);\n"
         "  float g = 0.5 + 0.5 * cos(uv.y * 10.0 - t * 1.9);\n"
@@ -492,6 +625,9 @@ bool init_pipeline(D3D11Ctx *ctx) {
         std::fprintf(stderr, "CreateRasterizerState failed.\n");
         return false;
     }
+    if (opt.verify_serial != 0 && !init_staging_texture(ctx)) {
+        return false;
+    }
     return true;
 }
 
@@ -500,10 +636,15 @@ void destroy_ctx(D3D11Ctx *ctx) {
         ctx->context->ClearState();
         ctx->context->Flush();
     }
+    if (ctx->waitable_handle != nullptr) {
+        CloseHandle(ctx->waitable_handle);
+        ctx->waitable_handle = nullptr;
+    }
     safe_release(ctx->rs);
     safe_release(ctx->cbuf);
     safe_release(ctx->ps);
     safe_release(ctx->vs);
+    safe_release(ctx->staging_1x1);
     safe_release(ctx->rtv);
     safe_release(ctx->swapchain);
     safe_release(ctx->context);
@@ -528,12 +669,35 @@ double qpc_freq() {
     return static_cast<double>(li.QuadPart);
 }
 
-bool draw_frame(D3D11Ctx *ctx, const Options &opt, float elapsed_s) {
+void encode_serial_rgb8(uint32_t serial, uint8_t *r8, uint8_t *g8, uint8_t *b8) {
+    *r8 = static_cast<uint8_t>(serial & 0xFFu);
+    *g8 = static_cast<uint8_t>((serial >> 8) & 0xFFu);
+    *b8 = static_cast<uint8_t>(((serial >> 16) ^ 0xA5u) & 0xFFu);
+}
+
+bool wait_for_swapchain(D3D11Ctx *ctx) {
+    if (ctx->waitable_handle == nullptr) {
+        return true;
+    }
+    const DWORD res = WaitForSingleObjectEx(ctx->waitable_handle, 5000, TRUE);
+    if (res == WAIT_OBJECT_0 || res == WAIT_IO_COMPLETION) {
+        return true;
+    }
+    std::fprintf(stderr, "WaitForSingleObjectEx(frame_latency) failed: %lu\n", res);
+    return false;
+}
+
+bool draw_frame(D3D11Ctx *ctx, const Options &opt, float elapsed_s, uint32_t frame_serial) {
     const float clear_col[4] = {0.05f, 0.05f, 0.08f, 1.0f};
     D3D11_VIEWPORT vp{};
-    vp.Width = static_cast<float>(opt.width);
-    vp.Height = static_cast<float>(opt.height);
+    vp.Width = static_cast<float>(ctx->cur_width);
+    vp.Height = static_cast<float>(ctx->cur_height);
     vp.MaxDepth = 1.0f;
+
+    uint8_t sr = 0;
+    uint8_t sg = 0;
+    uint8_t sb = 0;
+    encode_serial_rgb8(frame_serial, &sr, &sg, &sb);
 
     ctx->context->OMSetRenderTargets(1, &ctx->rtv, nullptr);
     ctx->context->ClearRenderTargetView(ctx->rtv, clear_col);
@@ -553,18 +717,62 @@ bool draw_frame(D3D11Ctx *ctx, const Options &opt, float elapsed_s) {
         auto *params = static_cast<ShaderParams *>(mapped.pData);
         params->time_s = elapsed_s;
         params->pass_idx = static_cast<float>(pass);
-        params->width = static_cast<float>(opt.width);
-        params->height = static_cast<float>(opt.height);
+        params->width = static_cast<float>(ctx->cur_width);
+        params->height = static_cast<float>(ctx->cur_height);
+        params->serial_r = static_cast<float>(sr) / 255.0f;
+        params->serial_g = static_cast<float>(sg) / 255.0f;
+        params->serial_b = static_cast<float>(sb) / 255.0f;
+        params->serial_enable = (opt.verify_serial != 0) ? 1.0f : 0.0f;
         ctx->context->Unmap(ctx->cbuf, 0);
         ctx->context->Draw(3, 0);
     }
     return true;
 }
 
-bool present_frame(D3D11Ctx *ctx, const Options &opt, double freq, double *out_present_ms) {
-    const UINT flags = (ctx->tearing_used && opt.sync_interval == 0) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+bool verify_backbuffer_serial(D3D11Ctx *ctx, uint32_t serial, Summary *summary) {
+    ID3D11Texture2D *backbuf = nullptr;
+    HRESULT hr = ctx->swapchain->GetBuffer(0, IID_PPV_ARGS(&backbuf));
+    if (FAILED(hr) || backbuf == nullptr) {
+        std::fprintf(stderr, "SwapChain::GetBuffer(verify) failed: 0x%08lx\n",
+                     static_cast<unsigned long>(hr));
+        return false;
+    }
+    D3D11_BOX src_box{};
+    src_box.left = 4;
+    src_box.top = 4;
+    src_box.front = 0;
+    src_box.right = 5;
+    src_box.bottom = 5;
+    src_box.back = 1;
+    ctx->context->CopySubresourceRegion(ctx->staging_1x1, 0, 0, 0, 0, backbuf, 0, &src_box);
+    safe_release(backbuf);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = ctx->context->Map(ctx->staging_1x1, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || mapped.pData == nullptr) {
+        std::fprintf(stderr, "Context::Map(staging_1x1) failed: 0x%08lx\n",
+                     static_cast<unsigned long>(hr));
+        return false;
+    }
+    uint8_t exp_r = 0;
+    uint8_t exp_g = 0;
+    uint8_t exp_b = 0;
+    encode_serial_rgb8(serial, &exp_r, &exp_g, &exp_b);
+    const auto *px = static_cast<const uint8_t *>(mapped.pData);
+    const bool ok = (px[0] == exp_b && px[1] == exp_g && px[2] == exp_r && px[3] == 0xFFu);
+    ctx->context->Unmap(ctx->staging_1x1, 0);
+
+    ++summary->serial_checks;
+    if (!ok) {
+        ++summary->serial_mismatches;
+    }
+    return true;
+}
+
+bool present_frame(D3D11Ctx *ctx, int sync_interval, double freq, double *out_present_ms) {
+    const UINT flags = (ctx->tearing_used && sync_interval == 0) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     const int64_t t0 = qpc_now();
-    const HRESULT hr = ctx->swapchain->Present(static_cast<UINT>(opt.sync_interval), flags);
+    const HRESULT hr = ctx->swapchain->Present(static_cast<UINT>(sync_interval), flags);
     const int64_t t1 = qpc_now();
     if (out_present_ms != nullptr) {
         *out_present_ms = static_cast<double>(t1 - t0) * 1000.0 / freq;
@@ -610,15 +818,115 @@ double compute_low1_fps(const std::vector<double> &frame_ms) {
     return (mean > 0.0) ? (1000.0 / mean) : 0.0;
 }
 
+bool maybe_resize_stress(D3D11Ctx *ctx, const Options &opt, int64_t now,
+                         int64_t measure_start, double freq, int *resize_count) {
+    if (opt.resize_stress <= 0 || *resize_count >= opt.resize_stress) {
+        return true;
+    }
+    const double frac =
+        static_cast<double>(*resize_count + 1) / static_cast<double>(opt.resize_stress + 1);
+    const int64_t target_qpc = measure_start + static_cast<int64_t>(opt.seconds * frac * freq);
+    if (now < target_qpc) {
+        return true;
+    }
+    const bool is_final = (*resize_count + 1 == opt.resize_stress);
+    const bool use_small = (!is_final && ((*resize_count % 2) == 0));
+    const int new_w = use_small ? std::max(64, opt.width - 64) : opt.width;
+    const int new_h = use_small ? std::max(64, opt.height - 64) : opt.height;
+    if (!resize_swapchain(ctx, new_w, new_h)) {
+        return false;
+    }
+    ++(*resize_count);
+    return true;
+}
+
+int select_sync_interval(const Options &opt, ModeSwitchState *ms, int64_t now) {
+    if (!ms->enabled || ms->done) {
+        return opt.sync_interval;
+    }
+    if (!ms->active && now >= ms->trigger_qpc) {
+        ms->active = true;
+        ms->start_qpc = now;
+    }
+    return ms->active ? 1 : opt.sync_interval;
+}
+
+void finish_mode_switch_frame(ModeSwitchState *ms, int64_t now, double freq) {
+    if (!ms->active) {
+        return;
+    }
+    ++ms->frames;
+    if (ms->frames >= 30) {
+        const double seg_s = static_cast<double>(now - ms->start_qpc) / freq;
+        ms->fps = (seg_s > 0.0) ? (static_cast<double>(ms->frames) / seg_s) : 0.0;
+        ms->active = false;
+        ms->done = true;
+    }
+}
+
+bool run_warmup(D3D11Ctx *ctx, const Options &opt, double freq, int64_t origin,
+                uint32_t *serial, bool *quit_early) {
+    const int64_t warmup_end = origin + static_cast<int64_t>(opt.warmup * freq);
+    while (qpc_now() < warmup_end) {
+        if (!pump_messages()) {
+            *quit_early = true;
+            return true;
+        }
+        const float elapsed = static_cast<float>(static_cast<double>(qpc_now() - origin) / freq);
+        ++(*serial);
+        if (!wait_for_swapchain(ctx) ||
+            !draw_frame(ctx, opt, elapsed, *serial) ||
+            !present_frame(ctx, opt.sync_interval, freq, nullptr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void finalize_mode_switch_if_active(ModeSwitchState *ms, int64_t end_qpc, double freq) {
+    if (ms->active && ms->frames > 0) {
+        const double seg_s = static_cast<double>(end_qpc - ms->start_qpc) / freq;
+        ms->fps = (seg_s > 0.0) ? (static_cast<double>(ms->frames) / seg_s) : 0.0;
+        ms->active = false;
+    }
+}
+
+bool maybe_verify_serial(D3D11Ctx *ctx, const Options &opt, uint64_t measured_idx,
+                         uint32_t serial, Summary *out) {
+    if (opt.verify_serial == 0 || (measured_idx % 30u) != 0u) {
+        return true;
+    }
+    return verify_backbuffer_serial(ctx, serial, out);
+}
+
+bool run_measured_frame(D3D11Ctx *ctx, const Options &opt, double freq, int64_t origin,
+                        int64_t measure_start, uint64_t measured_idx, uint32_t serial,
+                        ModeSwitchState *ms, Summary *out, double *out_present_ms) {
+    const int64_t loop_now = qpc_now();
+    if (!maybe_resize_stress(ctx, opt, loop_now, measure_start, freq, &out->resize_count)) {
+        return false;
+    }
+    const float elapsed = static_cast<float>(static_cast<double>(loop_now - origin) / freq);
+    if (!wait_for_swapchain(ctx) || !draw_frame(ctx, opt, elapsed, serial)) {
+        return false;
+    }
+    if (!maybe_verify_serial(ctx, opt, measured_idx, serial, out)) {
+        return false;
+    }
+    const int active_sync = select_sync_interval(opt, ms, qpc_now());
+    return present_frame(ctx, active_sync, freq, out_present_ms);
+}
+
 bool run_benchmark(D3D11Ctx *ctx, const Options &opt, Summary *out) {
     const double freq = qpc_freq();
     const int64_t origin = qpc_now();
-    const int64_t warmup_end = origin + static_cast<int64_t>(opt.warmup * freq);
-
-    while (qpc_now() < warmup_end) {
-        if (!pump_messages()) return true;
-        const float elapsed = static_cast<float>(static_cast<double>(qpc_now() - origin) / freq);
-        if (!draw_frame(ctx, opt, elapsed) || !present_frame(ctx, opt, freq, nullptr)) return false;
+    uint32_t serial = 0;
+    bool quit_early = false;
+    if (!run_warmup(ctx, opt, freq, origin, &serial, &quit_early)) {
+        return false;
+    }
+    if (quit_early) {
+        return true;
     }
 
     const int64_t measure_start = qpc_now();
@@ -629,23 +937,35 @@ bool run_benchmark(D3D11Ctx *ctx, const Options &opt, Summary *out) {
     frame_ms.reserve(4096);
     present_ms.reserve(4096);
 
-    while (qpc_now() < measure_end_target) {
+    ModeSwitchState ms{};
+    ms.enabled = (opt.mode_switch != 0);
+    ms.trigger_qpc = measure_start + static_cast<int64_t>(opt.seconds * 0.4 * freq);
+    uint64_t measured_idx = 0;
+
+    while (qpc_now() < measure_end_target || ms.active) {
         if (!pump_messages()) break;
-        const float elapsed = static_cast<float>(static_cast<double>(qpc_now() - origin) / freq);
+        ++serial;
+        ++measured_idx;
         double p_ms = 0.0;
-        if (!draw_frame(ctx, opt, elapsed) || !present_frame(ctx, opt, freq, &p_ms)) return false;
+        if (!run_measured_frame(ctx, opt, freq, origin, measure_start, measured_idx, serial,
+                                &ms, out, &p_ms)) {
+            return false;
+        }
         const int64_t now = qpc_now();
+        finish_mode_switch_frame(&ms, now, freq);
         frame_ms.push_back(static_cast<double>(now - prev_end) * 1000.0 / freq);
         present_ms.push_back(p_ms);
         prev_end = now;
     }
 
+    finalize_mode_switch_if_active(&ms, prev_end, freq);
     out->frames = frame_ms.size();
     out->duration_s = static_cast<double>(prev_end - measure_start) / freq;
     out->fps = (out->duration_s > 0.0) ? (static_cast<double>(out->frames) / out->duration_s) : 0.0;
     out->low1_fps = compute_low1_fps(frame_ms);
     out->frame = compute_metric_stats(frame_ms);
     out->present = compute_metric_stats(present_ms);
+    out->mode_switch_sync1_fps = ms.fps;
     return out->frames > 0;
 }
 
@@ -668,7 +988,7 @@ std::string json_escape(const std::string &input) {
 }
 
 std::string format_json(const Options &opt, const D3D11Ctx &ctx, const Summary &s) {
-    char buf[2048];
+    char buf[4096];
     const char *swap_effect = (opt.flip_model != 0) ? "flip_discard" : "discard";
     const std::string adapter = json_escape(ctx.adapter_description);
     std::snprintf(
@@ -684,6 +1004,7 @@ std::string format_json(const Options &opt, const D3D11Ctx &ctx, const Summary &
         "  \"swap_effect\": \"%s\",\n"
         "  \"allow_tearing_supported\": %s,\n"
         "  \"allow_tearing_used\": %s,\n"
+        "  \"waitable_used\": %s,\n"
         "  \"fill_passes\": %d,\n"
         "  \"max_frame_latency\": %d,\n"
         "  \"frames\": %llu,\n"
@@ -695,15 +1016,21 @@ std::string format_json(const Options &opt, const D3D11Ctx &ctx, const Summary &
         "  \"frame_p99_ms\": %.4f,\n"
         "  \"present_mean_ms\": %.4f,\n"
         "  \"present_p95_ms\": %.4f,\n"
-        "  \"present_p99_ms\": %.4f\n"
+        "  \"present_p99_ms\": %.4f,\n"
+        "  \"resize_count\": %d,\n"
+        "  \"mode_switch_sync1_fps\": %.3f,\n"
+        "  \"serial_checks\": %d,\n"
+        "  \"serial_mismatches\": %d\n"
         "}\n",
         adapter.c_str(), opt.width, opt.height, opt.format.c_str(), opt.sync_interval,
         opt.flip_model != 0 ? "true" : "false", swap_effect,
         ctx.tearing_supported ? "true" : "false", ctx.tearing_used ? "true" : "false",
+        ctx.waitable_used ? "true" : "false",
         opt.fill_passes, opt.max_frame_latency,
         static_cast<unsigned long long>(s.frames), s.duration_s, s.fps, s.low1_fps,
         s.frame.p50_ms, s.frame.p95_ms, s.frame.p99_ms,
-        s.present.mean_ms, s.present.p95_ms, s.present.p99_ms);
+        s.present.mean_ms, s.present.p95_ms, s.present.p99_ms,
+        s.resize_count, s.mode_switch_sync1_fps, s.serial_checks, s.serial_mismatches);
     return std::string(buf);
 }
 
@@ -740,7 +1067,7 @@ int main(int argc, char **argv) {
     const bool ready = create_bench_window(&ctx, opt.width, opt.height) &&
                        init_device(&ctx, opt) &&
                        init_swapchain_and_rtv(&ctx, opt) &&
-                       init_pipeline(&ctx);
+                       init_pipeline(&ctx, opt);
     Summary summary{};
     const bool ran = ready && run_benchmark(&ctx, opt, &summary);
     const std::string json = ran ? format_json(opt, ctx, summary) : std::string{};
@@ -754,5 +1081,5 @@ int main(int argc, char **argv) {
     if (!opt.json_path.empty() && !write_json_file(opt.json_path, json)) {
         return 1;
     }
-    return 0;
+    return (summary.serial_mismatches > 0) ? 1 : 0;
 }

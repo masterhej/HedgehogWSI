@@ -1,0 +1,2068 @@
+From 122c6fcc653d8196ecb0ac95296ded530142ac57 Mon Sep 17 00:00:00 2001
+From: HedgehogWSI <noreply@hedgehogwsi.local>
+Date: Fri, 18 Dec 2026 18:51:35 -0800
+Subject: [PATCH] dxmt: add opt-in asynchronous latest-completed-frame
+ presenter (D3D11 + D3D12)
+
+Add an opt-in asynchronous latest-completed-frame Metal presenter for
+SyncInterval == 0 swapchains in DXMT, shared across D3D11 and D3D12.
+
+When enabled via DXMT_ASYNC_PRESENT=1 or dxgi.asyncPresent = true,
+the existing present fragment pass (sRGB, HDR PQ/scRGB/EDR metadata,
+gamma LUT, MSAA resolve, and scaling/MetalFX) renders into a private
+5-slot texture ring on the producer command buffer rather than stalling
+encoding on CAMetalLayer.nextDrawable(). On GPU command completion, the
+latest completed snapshot is published to an independent presenter
+thread that acquires CAMetalDrawable instances off the producer thread
+and blits the newest completed frame onto an independent Metal command
+queue.
+
+SyncInterval >= 1, preferred_max_frame_rate > 0, DXGI_PRESENT_TEST,
+and default (opt-in disabled) execution remain strictly on the stock
+synchronous presentation path. Zero new winemetal exports or COM ABI
+changes are introduced.
+---
+ src/d3d11/d3d11_swapchain.cpp     |  61 +-
+ src/d3d12/d3d12_command_queue.cpp |  96 +++-
+ src/d3d12/d3d12_device.hpp        |  32 +-
+ src/d3d12/d3d12_swapchain.cpp     |  50 +-
+ src/dxmt/dxmt_command_queue.cpp   |  10 +-
+ src/dxmt/dxmt_command_queue.hpp   |   6 +-
+ src/dxmt/dxmt_context.cpp         |  72 ++-
+ src/dxmt/dxmt_context.hpp         |  12 +-
+ src/dxmt/dxmt_presenter.cpp       | 906 ++++++++++++++++++++++++++++--
+ src/dxmt/dxmt_presenter.hpp       | 207 ++++++-
+ 10 files changed, 1322 insertions(+), 130 deletions(-)
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index e32145f..e486cb5 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -207,6 +207,7 @@ public:
+ 
+   ~MTLD3D11SwapChain() {
+     device_context_->WaitUntilGPUIdle();
++    presenter->shutdown();
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+     CloseHandle(present_semaphore_);
+@@ -585,6 +586,12 @@ public:
+   };
+ 
+   void ApplyLayerProps() {
++    uint64_t observed_async_epoch = async_present_epoch_.load(std::memory_order_acquire);
++    bool was_async = async_present_submitted_.load(std::memory_order_acquire) || presenter->isAsyncActive();
++    if (was_async) {
++      device_context_->WaitUntilGPUIdle();
++      ClearAsyncPresentSubmittedIfUnchanged(observed_async_epoch);
++    }
+     auto target_color_space =
+         ConvertColorSpace(desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+@@ -593,8 +600,9 @@ public:
+     if (presenter->changeLayerProperties(
+             ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
+             desc_.Height * scale_factor, desc_.SampleDesc.Count
+-        ))
++        ) && !was_async)
+       device_context_->WaitUntilGPUIdle();
++    applied_color_space_ = target_color_space;
+   };
+ 
+   HRESULT GetOutputFromMonitor(
+@@ -768,9 +776,9 @@ public:
+ 
+     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
+ 
+-    device_context_->PrepareFlush();
+     if (hr == DXGI_STATUS_OCCLUDED) {
+       // flush commands without presenting
++      device_context_->PrepareFlush();
+       device_context_->Commit();
+       return hr;
+     }
+@@ -780,6 +788,23 @@ public:
+                      (preferred_max_frame_rate ? preferred_max_frame_rate
+                                                : init_refresh_rate_),
+                  preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
++    bool async_present = Presenter::isAsyncPresentEnabled() && SyncInterval == 0 && vsync_duration == 0.0 &&
++                         !(PresentFlags & DXGI_PRESENT_TEST);
++    // Drain only earlier async submissions, before preparing the synchronous frame.
++    while (!async_present && async_present_submitted_.load(std::memory_order_acquire)) {
++      auto observed_epoch = async_present_epoch_.load(std::memory_order_acquire);
++      lock.unlock();
++      device_context_->WaitUntilGPUIdle();
++      lock.lock();
++      if (async_present_epoch_.load(std::memory_order_acquire) == observed_epoch)
++        async_present_submitted_.store(false, std::memory_order_release);
++    }
++
++    device_context_->PrepareFlush();
++    if (async_present) {
++      async_present_epoch_.fetch_add(1, std::memory_order_release);
++      async_present_submitted_.store(true, std::memory_order_release);
++    }
+ 
+     auto &cmd_queue = device_->GetDXMTDevice().queue();
+     auto chunk = cmd_queue.CurrentChunk();
+@@ -790,7 +815,7 @@ public:
+     }
+     if constexpr (EnableMetalFX) {
+       chunk->emitcc([
+-        this, vsync_duration, backbuffer = backbuffer_->texture(),
++        this, vsync_duration, async_present, backbuffer = backbuffer_->texture(),
+         sync_state = SyncFrame(++presentation_count_),
+         upscaled = upscaled_backbuffer_->texture(),
+         scaler = this->metalfx_scaler, state = presenter->synchronizeLayerProperties()
+@@ -802,17 +827,17 @@ public:
+         scaler_info.output_width = upscaled->width();
+         scaler_info.output_height = upscaled->height();
+         ctx.upscale(backbuffer, upscaled, scaler);
+-        ctx.present(upscaled, presenter, vsync_duration, state.metadata);
++        ctx.present(upscaled, presenter, vsync_duration, state.metadata, std::move(state.gamma_lut), async_present);
+         ReleaseSemaphore(present_semaphore_, 1, nullptr);
+         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+       });
+     } else {
+       chunk->emitcc([
+-        this, vsync_duration, state = presenter->synchronizeLayerProperties(),
++        this, vsync_duration, async_present, state = presenter->synchronizeLayerProperties(),
+         sync_state = SyncFrame(++presentation_count_),
+         backbuffer = backbuffer_->texture()
+       ](ArgumentEncodingContext &ctx) mutable {
+-        ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
++        ctx.present(backbuffer, presenter, vsync_duration, state.metadata, std::move(state.gamma_lut), async_present);
+         ReleaseSemaphore(present_semaphore_, 1, nullptr);
+         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
+       });
+@@ -1040,9 +1065,20 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
+     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
+-    if (presenter->changeLayerColorSpace(target_color_space))
++    if (applied_color_space_ == target_color_space) {
++      colorspace_ = ColorSpace;
++      return S_OK;
++    }
++    uint64_t observed_async_epoch = async_present_epoch_.load(std::memory_order_acquire);
++    bool was_async = async_present_submitted_.load(std::memory_order_acquire) || presenter->isAsyncActive();
++    if (was_async) {
++      device_context_->WaitUntilGPUIdle();
++      ClearAsyncPresentSubmittedIfUnchanged(observed_async_epoch);
++    }
++    if (presenter->changeLayerColorSpace(target_color_space) && !was_async)
+       device_context_->WaitUntilGPUIdle();
+     colorspace_ = ColorSpace;
++    applied_color_space_ = target_color_space;
+     return S_OK;
+   }
+ 
+@@ -1070,6 +1106,12 @@ private:
+     return edr_value.maximum_potential_edr_color_component_value > 1.0f;
+   };
+ 
++  void ClearAsyncPresentSubmittedIfUnchanged(uint64_t observed_epoch) {
++    std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
++    if (async_present_epoch_.load(std::memory_order_acquire) == observed_epoch)
++      async_present_submitted_.store(false, std::memory_order_release);
++  }
++
+   Com<IDXGIFactory1> factory_;
+   Com<IMTLDXGIDevice> dxgi_device_;
+   WMT::Object native_view_;
+@@ -1088,6 +1130,7 @@ private:
+   wsi::DXMTWindowState window_state_;
+   uint32_t frame_latency;
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
++  WMTColorSpace applied_color_space_ = WMTColorSpaceInvalid;
+   double init_refresh_rate_ = DBL_MAX;
+   int preferred_max_frame_rate = 0;
+   HUDState hud;
+@@ -1096,6 +1139,8 @@ private:
+   dxmt::mutex mutex_;
+ 
+   bool handle_alt_tab_;
++  std::atomic<bool> async_present_submitted_{false};
++  std::atomic<uint64_t> async_present_epoch_{0};
+ 
+   std::conditional<EnableMetalFX, Rc<SpatialScaler>, std::monostate>::type metalfx_scaler;
+   std::conditional<EnableMetalFX, Com<D3D11ResourceCommon>, std::monostate>::type upscaled_backbuffer_;
+@@ -1149,4 +1194,4 @@ CreateSwapChain(
+   return S_OK;
+ };
+ 
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 744adcb..ff3918f 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -51,7 +51,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   struct InflightCommandBuffer {
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
+-    HANDLE semaphore{};
++    Rc<PresentSemaphore> semaphore{};
++    AsyncPresentTicket async_present_ticket{};
++    AsyncD3D12PresentGuard d3d12_present_guard{};
+   };
+ 
+   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+@@ -67,19 +69,30 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+     uint64_t internal_seq = 1;
+     for (;;) {
+       inflight_cmdbuf_seq_.wait(internal_seq, std::memory_order_acquire);
+-      if (inflight_cmdbuf_stop_.load() == internal_seq)
++      // The final sequence increment wakes the waiter without committing a buffer.
++      if (inflight_cmdbuf_stop_.load(std::memory_order_acquire) == internal_seq + 1)
+         break;
+       auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
+ 
+       if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled)
+         inflight.cmdbuf.waitUntilCompleted();
+-      if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
++      bool cmdbuf_error = inflight.cmdbuf.status() == WMTCommandBufferStatusError;
++      if (cmdbuf_error)
+         ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+ 
+-      if (inflight.semaphore)
+-        ReleaseSemaphore(inflight.semaphore, 1, nullptr);
++      if (inflight.semaphore && inflight.semaphore->handle())
++        ReleaseSemaphore(inflight.semaphore->handle(), 1, nullptr);
+ 
++      if (inflight.async_present_ticket) {
++        if (cmdbuf_error)
++          inflight.async_present_ticket.cancel();
++        else
++          inflight.async_present_ticket.publish();
++      }
++
++      auto d3d12_present_guard = std::move(inflight.d3d12_present_guard);
+       inflight = {};
++      d3d12_present_guard.reset();
+ 
+       inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
+       inflight_cmdbuf_count_.notify_one();
+@@ -99,22 +112,25 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+         queue(queue),
+         lock(queue->mutex_commit_),
+         seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
+-        inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
+-        pool(WMT::MakeAutoreleasePool()) {
++        inflight(queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]) {
++      uint64_t count;
++      while ((count = queue->inflight_cmdbuf_count_.load(std::memory_order_acquire)) >= kCommandQueueSize) {
++        queue->inflight_cmdbuf_count_.wait(count, std::memory_order_acquire);
++      }
++      pool = WMT::MakeAutoreleasePool();
+       inflight.cmdbuf = queue->queue_.commandBuffer();
+     };
+ 
+     ~CommittingScope() {
+       inflight.cmdbuf.commit();
++      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
+       queue->inflight_cmdbuf_seq_.notify_one();
+-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
+     }
+   };
+ 
+   CommittingScope
+   StartCommitting() {
+-    inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
+     return CommittingScope(this);
+   }
+ 
+@@ -124,9 +140,13 @@ public:
+       inflight_cmdbuf_wait_thread_([this]() { this->CommandBufferWaitingThread(); }) {}
+ 
+   ~MTLD3D12CommandQueueImpl() {
+-    std::lock_guard<dxmt::mutex> lock(mutex_commit_);
+-    inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.fetch_add(1));
+-    inflight_cmdbuf_seq_.notify_one();
++    {
++      std::lock_guard<dxmt::mutex> lock(mutex_commit_);
++      uint64_t stop_seq = inflight_cmdbuf_seq_.load(std::memory_order_relaxed) + 1;
++      inflight_cmdbuf_stop_.store(stop_seq, std::memory_order_release);
++      inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
++      inflight_cmdbuf_seq_.notify_one();
++    }
+     inflight_cmdbuf_wait_thread_.join();
+   }
+ 
+@@ -461,25 +481,51 @@ public:
+   }
+ 
+   HRESULT
+-  Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) {
++  Present(
++      Presenter *presenter, ID3D12Resource *backbuffer, Rc<PresentSemaphore> hLantecyWaitable, double after,
++      bool async_present
++  ) {
+     auto scope = StartCommitting();
+     auto &cmdbuf = scope.inflight.cmdbuf;
+ 
++    if (async_present)
++      scope.inflight.d3d12_present_guard = AsyncD3D12PresentGuard(Rc<Presenter>(presenter));
++
+     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
+     auto &view = g->texture->view(g->texture->fullView);
+ 
+     auto state = presenter->synchronizeLayerProperties();
+-    auto drawable = presenter->encodeCommands(
+-        cmdbuf, view.texture, state.metadata,
+-        [&](auto encoder) { encoder.waitForFence(fence_, WMTRenderStageFragment); },
+-        [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }
+-    );
+-
+-    if (after > 0)
+-      cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
+-    else
+-      cmdbuf.presentDrawable(drawable);
+-    scope.inflight.semaphore = hLantecyWaitable;
++    auto wait_fences = [&](WMT::RenderCommandEncoder encoder) {
++      encoder.waitForFence(fence_, WMTRenderStageFragment);
++    };
++    auto update_fences = [&](WMT::RenderCommandEncoder encoder) {
++      encoder.updateFence(fence_, WMTRenderStageFragment);
++    };
++
++    bool fallback_sync = !async_present;
++    if (async_present) {
++      auto result = presenter->encodeAsyncCommands(
++          cmdbuf, view.texture, state.metadata, state.gamma_lut, wait_fences, update_fences
++      );
++      if (result.status == Presenter::AsyncPresentEncodeStatus::Encoded) {
++        scope.inflight.async_present_ticket = std::move(result.ticket);
++      } else if (result.status == Presenter::AsyncPresentEncodeStatus::FallbackSync) {
++        fallback_sync = true;
++      }
++    }
++
++    if (fallback_sync) {
++      auto drawable = presenter->encodeCommands(
++          cmdbuf, view.texture, state.metadata, state.gamma_lut, wait_fences, update_fences
++      );
++      if (drawable) {
++        if (after > 0)
++          cmdbuf.presentDrawableAfterMinimumDuration(drawable, after);
++        else
++          cmdbuf.presentDrawable(drawable);
++      }
++    }
++    scope.inflight.semaphore = std::move(hLantecyWaitable);
+ 
+     return S_OK;
+   }
+@@ -494,4 +540,4 @@ CreateCommandQueue(MTLD3D12Device *pDevice, const D3D12_COMMAND_QUEUE_DESC *pDes
+   return command_queue->QueryInterface(riid, ppCommandQueue);
+ };
+ 
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b5ef8da..3bec3cd 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -55,9 +55,39 @@ public:
+   ) = 0;
+ };
+ 
++class PresentSemaphore {
++  std::atomic<uint32_t> refcount_ = 0u;
++  HANDLE handle_ = nullptr;
++
++public:
++  explicit PresentSemaphore(HANDLE handle) : handle_(handle) {}
++  PresentSemaphore(const PresentSemaphore &) = delete;
++  PresentSemaphore &operator=(const PresentSemaphore &) = delete;
++  ~PresentSemaphore() {
++    if (handle_)
++      ::CloseHandle(handle_);
++  }
++
++  void incRef() {
++    refcount_.fetch_add(1u, std::memory_order_relaxed);
++  }
++
++  void decRef() {
++    if (refcount_.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
++      delete this;
++  }
++
++  HANDLE handle() const {
++    return handle_;
++  }
++};
++
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
+-  virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
++  virtual HRESULT Present(
++      Presenter *presenter, ID3D12Resource *backbuffer, Rc<PresentSemaphore> hLantecyWaitable, double after,
++      bool async_present = false
++  ) = 0;
+ };
+ 
+ class MTLD3D12Resource : public ID3D12Resource {
+diff --git a/src/d3d12/d3d12_swapchain.cpp b/src/d3d12/d3d12_swapchain.cpp
+index 021bcfe..1ac9110 100644
+--- a/src/d3d12/d3d12_swapchain.cpp
++++ b/src/d3d12/d3d12_swapchain.cpp
+@@ -134,13 +134,14 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
+   DXGI_SWAP_CHAIN_DESC1 desc_;
+   D3D12_RESOURCE_DESC backbuffer_desc_;
+   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
+-  HANDLE present_semaphore_;
++  Rc<PresentSemaphore> present_semaphore_;
+   std::unique_ptr<CpuFence> frame_latency_fence_;
+   WMT::Object native_view_;
+   WMT::MetalLayer layer_weak_;
+   Rc<Presenter> presenter;
+   uint32_t frame_latency;
+   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
++  WMTColorSpace applied_color_space_ = WMTColorSpaceInvalid;
+   float scale_factor = 1.0;
+   HUDState hud;
+   double init_refresh_rate_ = DBL_MAX;
+@@ -183,7 +184,9 @@ public:
+     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
+ 
+     frame_latency = kSwapchainLatency;
+-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
++    if (HANDLE sem = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr)) {
++      present_semaphore_ = new PresentSemaphore(sem);
++    }
+ 
+     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+       frame_latency_fence_ = std::make_unique<CpuFence>();
+@@ -229,9 +232,14 @@ public:
+   }
+ 
+   ~MTLD3D12SwapChain() {
++    if (presenter) {
++      presenter->waitForD3D12PresentsIdle();
++      presenter->shutdown();
++      presenter = nullptr;
++    }
+     WMT::ReleaseMetalView(native_view_);
+     native_view_ = {};
+-    CloseHandle(present_semaphore_);
++    present_semaphore_ = nullptr;
+   };
+ 
+   HRESULT
+@@ -586,16 +594,17 @@ public:
+ 
+   void
+   ApplyLayerProps() {
++    if (presenter->isAsyncActive() || presenter->hasPendingD3D12Presents())
++      presenter->waitForD3D12PresentsIdle();
+     auto target_color_space = ConvertColorSpace(
+         desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : colorspace_,
+         LayerSupportEDR()
+     );
+-    if (presenter->changeLayerProperties(
+-            ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
+-            desc_.Height * scale_factor, desc_.SampleDesc.Count
+-        )) {
+-      // TODO(d3d12): flush command queue
+-    }
++    presenter->changeLayerProperties(
++        ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
++        desc_.Height * scale_factor, desc_.SampleDesc.Count
++    );
++    applied_color_space_ = target_color_space;
+   };
+ 
+   HRESULT GetOutputFromMonitor(
+@@ -724,9 +733,11 @@ public:
+         SyncInterval * 1.0 / (preferred_max_frame_rate ? preferred_max_frame_rate : init_refresh_rate_),
+         preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0
+     );
++    bool async_present = Presenter::isAsyncPresentEnabled() && SyncInterval == 0 && vsync_duration == 0.0 &&
++                         !(PresentFlags & DXGI_PRESENT_TEST);
+ 
+     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
+-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
++    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration, async_present);
+ 
+     presentation_count_ += 1;
+ 
+@@ -785,8 +796,8 @@ public:
+     if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+       return E_INVALIDARG;
+     }
+-    if (max_latency > frame_latency) {
+-      ReleaseSemaphore(present_semaphore_, max_latency - frame_latency, nullptr);
++    if (max_latency > frame_latency && present_semaphore_) {
++      ReleaseSemaphore(present_semaphore_->handle(), max_latency - frame_latency, nullptr);
+     }
+     frame_latency = max_latency;
+ 
+@@ -803,14 +814,16 @@ public:
+ 
+   HANDLE STDMETHODCALLTYPE
+   GetFrameLatencyWaitableObject() override {
+-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
++    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) || !present_semaphore_) {
+       return nullptr;
+     }
+ 
+     HANDLE result = nullptr;
+     HANDLE processHandle = GetCurrentProcess();
+ 
+-    if (!DuplicateHandle(processHandle, present_semaphore_, processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
++    if (!DuplicateHandle(
++            processHandle, present_semaphore_->handle(), processHandle, &result, 0, FALSE, DUPLICATE_SAME_ACCESS
++        )) {
+       return nullptr;
+     }
+ 
+@@ -855,10 +868,15 @@ public:
+   HRESULT STDMETHODCALLTYPE
+   SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override {
+     auto target_color_space = ConvertColorSpace(ColorSpace, LayerSupportEDR());
+-    if (presenter->changeLayerColorSpace(target_color_space)) {
+-      // TODO(d3d12): flush command queue
++    if (applied_color_space_ == target_color_space) {
++      colorspace_ = ColorSpace;
++      return S_OK;
+     }
++    if (presenter->isAsyncActive() || presenter->hasPendingD3D12Presents())
++      presenter->waitForD3D12PresentsIdle();
++    presenter->changeLayerColorSpace(target_color_space);
+     colorspace_ = ColorSpace;
++    applied_color_space_ = target_color_space;
+     return S_OK;
+   }
+ 
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 89ffc37..4b2ae6c 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -197,7 +197,8 @@ CommandQueue::WaitForFinishThread() {
+     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+       chunk.attached_cmdbuf.waitUntilCompleted();
+     }
+-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
++    bool cmdbuf_error = chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError;
++    if (cmdbuf_error) {
+       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+     }
+     if (auto logs = chunk.attached_cmdbuf.logs()) {
+@@ -206,6 +207,13 @@ CommandQueue::WaitForFinishThread() {
+       }
+     }
+ 
++    if (chunk.async_present_ticket) {
++      if (cmdbuf_error)
++        chunk.async_present_ticket.cancel();
++      else
++        chunk.async_present_ticket.publish();
++    }
++
+     if (chunk.signal_frame_latency_fence_ != ~0ull)
+       frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+ 
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index e109af7..bda5263 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -116,7 +116,7 @@ public:
+     list_enc.execute(enc);
+     attached_cmdbuf = cmdbuf;
+     auto t1 = clock::now();
+-    readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
++    readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id, &async_present_ticket);
+     auto t2 = clock::now();
+     statistics.encode_prepare_interval += (t1 - t0);
+     statistics.encode_flush_interval += (t2 - t1);
+@@ -128,11 +128,12 @@ public:
+   uint64_t signal_frame_latency_fence_;
+   QueryReadbacks readback;
+   uint64_t resource_initializer_event_id;
++  AsyncPresentTicket async_present_ticket;
+ 
+ private:
+   CommandQueue *queue;
+   WMT::Reference<WMT::CommandBuffer> attached_cmdbuf;
+-  
++
+   CommandList<ArgumentEncodingContext> list_enc;
+   AllocationRefTracking ref_tracker;
+ 
+@@ -144,6 +145,7 @@ public:
+   void
+   reset() noexcept {
+     signal_frame_latency_fence_ = ~0ull;
++    async_present_ticket.cancel();
+     readback = {};
+     list_enc.reset();
+     ref_tracker.clear();
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 7b29f1e..9b8c3a1 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -530,7 +530,10 @@ ArgumentEncodingContext::resolveTexture(
+ };
+ 
+ void
+-ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
++ArgumentEncodingContext::present(
++    Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
++    WMT::Reference<WMT::Texture> gamma_lut, bool async_present
++) {
+   assert(!encoder_current);
+   auto encoder_info = allocate<PresentData>();
+   encoder_info->type = EncoderType::Present;
+@@ -540,6 +543,8 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
+   encoder_info->presenter = presenter;
+   encoder_info->after = after;
+   encoder_info->metadata = metadata;
++  encoder_info->gamma_lut = std::move(gamma_lut);
++  encoder_info->async_present = async_present;
+ 
+   encoder_current = encoder_info;
+   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+@@ -861,7 +866,9 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
+ constexpr unsigned kEncoderOptimizerThreshold = 64;
+ 
+ QueryReadbacks
+-ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
++ArgumentEncodingContext::flushCommands(
++    WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id, AsyncPresentTicket *async_present_ticket
++) {
+   assert(!encoder_current);
+ 
+   unsigned encoder_count = encoder_count_;
+@@ -1087,21 +1094,54 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+     case EncoderType::Present: {
+       auto data = static_cast<PresentData *>(current);
+       auto t0 = clock::now();
+-      auto drawable = data->presenter->encodeCommands(
+-          cmdbuf, data->backbuffer, data->metadata,
+-          [&](WMT::RenderCommandEncoder encoder) {
+-            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+-          },
+-          [&](WMT::RenderCommandEncoder encoder) {
+-            data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
++      auto wait_fences = [&](WMT::RenderCommandEncoder encoder) {
++        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
++      };
++      auto update_fences = [&](WMT::RenderCommandEncoder encoder) {
++        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
++      };
++      auto emit_fence_barrier = [&]() {
++        if (!data->fence_wait.empty() || !data->fence_update.empty()) {
++          if (auto blit = cmdbuf.blitCommandEncoder()) {
++            data->fence_wait.forEach([&](auto id) { blit.waitForFence(fence_pool_[id]); });
++            data->fence_update.forEach([&](auto id) { blit.updateFence(fence_pool_[id]); });
++            blit.endEncoding();
+           }
+-      );
+-      auto t1 = clock::now();
+-      currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
+-      if (data->after > 0)
+-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+-      else
+-        cmdbuf.presentDrawable(drawable);
++        }
++      };
++
++      bool fallback_sync = !data->async_present || !async_present_ticket;
++      if (!fallback_sync) {
++        auto result = data->presenter->encodeAsyncCommands(
++            cmdbuf, data->backbuffer, data->metadata, data->gamma_lut, wait_fences, update_fences
++        );
++        if (result.status == Presenter::AsyncPresentEncodeStatus::Encoded) {
++          *async_present_ticket = std::move(result.ticket);
++        } else if (result.status == Presenter::AsyncPresentEncodeStatus::SkippedBusy) {
++          emit_fence_barrier();
++        } else {
++          fallback_sync = true;
++        }
++      }
++
++      if (fallback_sync) {
++        auto drawable = data->presenter->encodeCommands(
++            cmdbuf, data->backbuffer, data->metadata, data->gamma_lut, wait_fences, update_fences
++        );
++        auto t1 = clock::now();
++        currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
++        if (drawable) {
++          if (data->after > 0)
++            cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
++          else
++            cmdbuf.presentDrawable(drawable);
++        } else {
++          emit_fence_barrier();
++        }
++      } else {
++        auto t1 = clock::now();
++        currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
++      }
+       data->~PresentData();
+       break;
+     }
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index eabe872..cebf194 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -248,9 +248,11 @@ class Presenter;
+ 
+ struct PresentData : EncoderData {
+   WMT::Reference<WMT::Texture> backbuffer;
++  WMT::Reference<WMT::Texture> gamma_lut;
+   Rc<Presenter> presenter;
+   double after;
+   DXMTPresentMetadata metadata;
++  bool async_present;
+ };
+ 
+ struct SpatialUpscaleData : EncoderData {
+@@ -665,7 +667,10 @@ public:
+     return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T());
+   };
+ 
+-  void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
++  void present(
++      Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata,
++      WMT::Reference<WMT::Texture> gamma_lut, bool async_present = false
++  );
+ 
+   void upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler);
+ 
+@@ -769,7 +774,10 @@ public:
+   
+   AllocatedTempBufferSlice allocateTempBuffer1(size_t size, size_t alignment);
+ 
+-  QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
++  QueryReadbacks flushCommands(
++      WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id,
++      AsyncPresentTicket *async_present_ticket = nullptr
++  );
+ 
+   uint64_t currentSeqId() {return seq_id_;}
+ 
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index e5aec04..93a1c78 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -1,13 +1,120 @@
+ 
+ #include <algorithm>
++#include <chrono>
++#ifndef _WIN32
++#include <exception>
++#endif
++#include <optional>
+ #include "Metal.hpp"
++#include "config/config.hpp"
+ #include "dxmt_format.hpp"
+ #include "dxmt_presenter.hpp"
++#include "log/log.hpp"
++#include "util_env.hpp"
+ #include "util_likely.hpp"
+-
++#include "util_win32_compat.h"
+ 
+ namespace dxmt {
+ 
++void
++AsyncPresentTicket::publish() {
++  if (presenter && slot != ~0u) {
++    auto p = std::move(presenter);
++    uint32_t s = slot;
++    uint64_t g = generation;
++    slot = ~0u;
++    generation = 0;
++    p->publishAsyncSlot(s, g);
++  }
++}
++
++void
++AsyncPresentTicket::cancel() {
++  if (presenter && slot != ~0u) {
++    auto p = std::move(presenter);
++    uint32_t s = slot;
++    uint64_t g = generation;
++    slot = ~0u;
++    generation = 0;
++    p->cancelAsyncSlot(s, g);
++  }
++}
++
++AsyncD3D12PresentGuard::AsyncD3D12PresentGuard(Rc<Presenter> presenter) :
++    presenter(std::move(presenter)) {
++  if (this->presenter)
++    this->presenter->beginD3D12Present();
++}
++
++void
++AsyncD3D12PresentGuard::reset() {
++  if (presenter) {
++    auto p = std::move(presenter);
++    p->endD3D12Present();
++  }
++}
++
++class Presenter::AsyncPauseGuard {
++public:
++  AsyncPauseGuard(Presenter &presenter, bool invalidate_slots, bool release_textures) :
++      presenter_(presenter) {
++    std::unique_lock<dxmt::mutex> lock(presenter_.async_mutex_);
++    presenter_.async_pause_depth_++;
++    if (invalidate_slots)
++      presenter_.invalidateAsyncSlotsLocked(release_textures);
++    presenter_.async_backoff_cv_.notify_all();
++    presenter_.async_idle_cv_.wait(lock, [&]() { return !presenter_.async_presenting_; });
++  }
++  AsyncPauseGuard(const AsyncPauseGuard &) = delete;
++  AsyncPauseGuard &operator=(const AsyncPauseGuard &) = delete;
++  ~AsyncPauseGuard() {
++    std::lock_guard<dxmt::mutex> lock(presenter_.async_mutex_);
++    presenter_.async_pause_depth_--;
++    if (presenter_.async_pause_depth_ == 0 && !presenter_.async_paused_)
++      presenter_.async_cv_.notify_all();
++  }
++
++private:
++  Presenter &presenter_;
++};
++
++bool
++Presenter::isAsyncPresentEnabled() {
++  static const bool enabled = []() {
++    bool env_enabled = env::getEnvVar("DXMT_ASYNC_PRESENT") == "1";
++    bool config_enabled = Config::getInstance().getOption<bool>("dxgi.asyncPresent", false);
++    return env_enabled || config_enabled;
++  }();
++  return enabled;
++}
++
++void
++Presenter::incRef() {
++  refcount_.fetch_add(1u, std::memory_order_acquire);
++}
++
++void
++Presenter::decRef() {
++  if (refcount_.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
++    delete this;
++}
++
++WMT::Reference<WMT::Texture>
++Presenter::createGammaLutTexture() {
++  WMTTextureInfo texture_info{};
++  texture_info.type = WMTTextureType2D;
++  texture_info.pixel_format = WMTPixelFormatRGBA32Float;
++  texture_info.usage = WMTTextureUsageShaderRead;
++  texture_info.options = WMTResourceStorageModeShared;
++  texture_info.width = DXMT_GAMMA_CP_COUNT;
++  texture_info.height = 1;
++  texture_info.depth = 1;
++  texture_info.mipmap_level_count = 1;
++  texture_info.sample_count = 1;
++  texture_info.array_length = 1;
++  return device_.newTexture(texture_info);
++}
++
+ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count) :
+     device_(device),
+     layer_(layer),
+@@ -20,46 +127,144 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+   layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
+   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
+ 
+-  WMTTextureInfo texture_info;
+-  texture_info.type = WMTTextureType2D;
+-  texture_info.pixel_format = WMTPixelFormatRGBA32Float;
+-  texture_info.usage = WMTTextureUsageShaderRead;
+-  texture_info.options = WMTResourceStorageModeShared;
+-  texture_info.width = DXMT_GAMMA_CP_COUNT;
+-  texture_info.height = 1;
+-  texture_info.depth = 1;
+-  texture_info.mipmap_level_count = 1;
+-  texture_info.sample_count = 1;
+-  texture_info.array_length = 1;
+-  gamma_lut_texture_ = device.newTexture(texture_info);
++  gamma_lut_texture_ = createGammaLutTexture();
++}
++
++Presenter::~Presenter() {
++  shutdown();
++}
++
++bool
++Presenter::isAsyncActive() const {
++  if (!async_active_.load(std::memory_order_acquire))
++    return false;
++  std::lock_guard<dxmt::mutex> lock(async_mutex_);
++  if (async_shutdown_)
++    return false;
++  if (!async_paused_ || async_presenting_)
++    return true;
++  for (const auto &slot : async_slots_) {
++    if (slot.state != AsyncSlotState::Free)
++      return true;
++  }
++  return false;
++}
++
++bool
++Presenter::hasPendingD3D12Presents() const {
++  return inflight_d3d12_presents_.load(std::memory_order_acquire) > 0;
++}
++
++void
++Presenter::waitForD3D12PresentsIdle() {
++  if (inflight_d3d12_presents_.load(std::memory_order_acquire) == 0)
++    return;
++  std::unique_lock<dxmt::mutex> lock(async_mutex_);
++  async_idle_cv_.wait(lock, [&]() { return inflight_d3d12_presents_.load(std::memory_order_acquire) == 0; });
++}
++
++void
++Presenter::shutdown() {
++#ifdef _WIN32
++  HANDLE thread_to_join = nullptr;
++#else
++  std::thread thread_to_join;
++#endif
++  {
++    std::lock_guard<dxmt::mutex> lock(async_mutex_);
++    if (async_shutdown_)
++      return;
++    async_shutdown_ = true;
++    invalidateAsyncSlotsLocked(false);
++    async_cv_.notify_all();
++    async_backoff_cv_.notify_all();
++    async_idle_cv_.notify_all();
++#ifdef _WIN32
++    thread_to_join = async_thread_;
++    async_thread_ = nullptr;
++#else
++    if (async_thread_.joinable())
++      thread_to_join = std::move(async_thread_);
++#endif
++  }
++
++#ifdef _WIN32
++  if (thread_to_join != nullptr) {
++    ::WaitForSingleObject(thread_to_join, INFINITE);
++    ::CloseHandle(thread_to_join);
++  }
++#else
++  if (thread_to_join.joinable())
++    thread_to_join.join();
++#endif
++
++  {
++    std::lock_guard<dxmt::mutex> lock(async_mutex_);
++    for (auto &slot : async_slots_) {
++      slot.texture = nullptr;
++      slot.width = 0;
++      slot.height = 0;
++      slot.format = WMTPixelFormatInvalid;
++      slot.state = AsyncSlotState::Free;
++      slot.generation = 0;
++      slot.frame_seq = 0;
++    }
++    present_queue_ = nullptr;
++    async_thread_started_ = false;
++    async_paused_ = false;
++    async_presenting_ = false;
++    async_active_.store(false, std::memory_order_release);
++  }
+ }
+ 
+ bool
+ Presenter::changeLayerProperties(
+     WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
+ ) {
+-  bool should_invalidated = colorspace_ != colorspace;
+-  should_invalidated |= source_format_ != format;
++  std::unique_lock<dxmt::mutex> lock(async_mutex_);
++  bool pipeline_changed = colorspace_ != colorspace || source_format_ != format || sample_count_ != sample_count;
++  bool size_changed = layer_props_.drawable_width != width || layer_props_.drawable_height != height;
++
+   source_format_ = format;
+-  should_invalidated |= sample_count_ != sample_count;
+   sample_count_ = sample_count;
+   layer_props_.pixel_format = Forget_sRGB(format);
+   layer_props_.drawable_height = height;
+   layer_props_.drawable_width = width;
+   colorspace_ = colorspace;
+-  if (should_invalidated)
++
++  // Even a same-size resize replaces the backbuffers. Only the slot textures can be reused.
++  invalidateAsyncSlotsLocked(size_changed || pipeline_changed);
++  bool pause = async_thread_started_;
++  if (pause) {
++    async_pause_depth_++;
++    async_backoff_cv_.notify_all();
++    async_idle_cv_.wait(lock, [&]() { return !async_presenting_; });
++  }
++  lock.unlock();
++
++  if (pipeline_changed)
+     pso_valid.clear(); // defer changes
+   else
+     layer_.setProps(layer_props_);
+-  return should_invalidated;
++
++  if (pause) {
++    lock.lock();
++    async_pause_depth_--;
++    if (async_pause_depth_ == 0 && !async_paused_)
++      async_cv_.notify_all();
++  }
++  return pipeline_changed;
+ }
+ 
+ bool
+ Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
+   bool should_invalidated = colorspace_ != colorspace;
+   colorspace_ = colorspace;
+-  if (should_invalidated)
++  if (should_invalidated) {
++    if (unlikely(async_active_.load(std::memory_order_acquire)))
++      drainAsyncPresent(true, false);
+     pso_valid.clear();
++  }
+   return should_invalidated;
+ }
+ 
+@@ -68,10 +273,14 @@ Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
+   if (metadata) {
+     has_hdr_metadata_ = true;
+     hdr_metadata_ = *metadata;
++    if (unlikely(async_active_.load(std::memory_order_acquire)))
++      drainAsyncPresent(true, false);
+     pso_valid.clear();
+   } else {
+     if (has_hdr_metadata_) {
+       has_hdr_metadata_ = false;
++      if (unlikely(async_active_.load(std::memory_order_acquire)))
++        drainAsyncPresent(true, false);
+       pso_valid.clear();
+     }
+   }
+@@ -81,23 +290,42 @@ void
+ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
+   if (!gamma_ramp && gamma_version_ != 0) {
+     gamma_version_ = 0;
++    if (unlikely(async_active_.load(std::memory_order_acquire)))
++      drainAsyncPresent(true, false);
+     pso_valid.clear();
+     return;
+   }
+   if (gamma_ramp && gamma_version_ != gamma_ramp->version) {
+-    gamma_version_ = gamma_ramp->version;
+     for (uint32_t i = 0; i < DXMT_GAMMA_CP_COUNT; i++) {
+       gamma_lut_rgba_[i * 4 + 0] = std::clamp(gamma_ramp->red[i], 0.f, 1.f);
+       gamma_lut_rgba_[i * 4 + 1] = std::clamp(gamma_ramp->green[i], 0.f, 1.f);
+       gamma_lut_rgba_[i * 4 + 2] = std::clamp(gamma_ramp->blue[i], 0.f, 1.f);
+       gamma_lut_rgba_[i * 4 + 3] = 1.0f;
+     }
+-    gamma_lut_texture_.replaceRegion(
++    auto new_lut = createGammaLutTexture();
++    if (!new_lut) {
++      ERR("Failed to allocate updated gamma LUT texture");
++      return;
++    }
++    new_lut.replaceRegion(
+           {0, 0, 0}, {DXMT_GAMMA_CP_COUNT, 1, 1}, 0, 0,
+           gamma_lut_rgba_.data(),
+           DXMT_GAMMA_CP_COUNT * sizeof(float) * 4,
+           0);
+-    pso_valid.clear();
++    WMT::Reference<WMT::Texture> old_lut;
++    {
++      std::lock_guard<dxmt::mutex> lock(gamma_lut_mutex_);
++      old_lut = std::move(gamma_lut_texture_);
++      gamma_lut_texture_ = std::move(new_lut);
++    }
++    bool was_gamma_enabled = gamma_version_ != 0;
++    bool now_gamma_enabled = gamma_ramp->version != 0;
++    gamma_version_ = gamma_ramp->version;
++    if (was_gamma_enabled != now_gamma_enabled) {
++      if (unlikely(async_active_.load(std::memory_order_acquire)))
++        drainAsyncPresent(true, false);
++      pso_valid.clear();
++    }
+   }
+ }
+ 
+@@ -121,9 +349,30 @@ Presenter::synchronizeLayerProperties() {
+                                                    : nullptr;
+   if (unlikely(!pso_valid.test_and_set())) {
+     frame_presented_.wait(frame_requested_);
+-    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
++    std::optional<AsyncPauseGuard> guard;
++    if (unlikely(async_active_.load(std::memory_order_acquire))) {
++      guard.emplace(*this, true, true);
++    }
++    buildRenderPipelineState(
++        final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
++        gamma_version_ != 0, true, true
++    );
+     layer_.setProps(layer_props_);
+     layer_.setColorSpace(final_colorspace);
++  } else {
++    bool missing_blit = false;
++    bool missing_scale = false;
++    {
++      std::lock_guard<dxmt::mutex> lock(pso_mutex_);
++      missing_blit = !present_blit_;
++      missing_scale = !present_scale_;
++    }
++    if (unlikely(missing_blit || missing_scale)) {
++      buildRenderPipelineState(
++          final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
++          gamma_version_ != 0, missing_blit, missing_scale
++      );
++    }
+   }
+ 
+   DXMTPresentMetadata metadata;
+@@ -147,46 +396,549 @@ Presenter::synchronizeLayerProperties() {
+   if (final_colorspace == WMTColorSpaceHDR_scRGB)
+     metadata.edr_scale *= 0.8;
+ 
+-  return {metadata, ++frame_requested_, this};
++  WMT::Reference<WMT::Texture> gamma_lut;
++  {
++    std::lock_guard<dxmt::mutex> lock(gamma_lut_mutex_);
++    gamma_lut = gamma_lut_texture_;
++  }
++
++  return {metadata, std::move(gamma_lut), ++frame_requested_, this};
+ }
+ 
+-WMT::MetalDrawable
+-Presenter::encodeCommands(
+-    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
++bool
++Presenter::encodePresentPass(
++    WMT::CommandBuffer cmdbuf, WMT::Texture target, double width, double height, WMT::Texture backbuffer,
++    DXMTPresentMetadata metadata, WMT::Texture gamma_lut,
+     std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+     std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+ ) {
+-  auto drawable = layer_.nextDrawable();
++  if (!cmdbuf || !target || !backbuffer)
++    return false;
++
++  bool matched = backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height;
++  WMT::Reference<WMT::RenderPipelineState> selected_pso;
++  {
++    std::lock_guard<dxmt::mutex> lock(pso_mutex_);
++    selected_pso = matched ? (present_blit_ ? present_blit_ : present_scale_) : present_scale_;
++  }
++  if (!selected_pso)
++    return false;
+ 
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+   info.colors[0].load_action = WMTLoadActionDontCare;
+   info.colors[0].store_action = WMTStoreActionStore;
+-  info.colors[0].texture = drawable.texture();
++  info.colors[0].texture = target;
+   auto encoder = cmdbuf.renderCommandEncoder(info);
++  if (!encoder)
++    return false;
++
++  WMT::Reference<WMT::Texture> fallback_gamma_lut;
++  if (!gamma_lut) {
++    std::lock_guard<dxmt::mutex> lock(gamma_lut_mutex_);
++    fallback_gamma_lut = gamma_lut_texture_;
++    gamma_lut = fallback_gamma_lut;
++  }
++
+   wait_fences(encoder);
+   encoder.setFragmentTexture(backbuffer, 0);
+-  encoder.setFragmentTexture(gamma_lut_texture_, 1);
+-
+-  double width = layer_props_.drawable_width;
+-  double height = layer_props_.drawable_height;
++  encoder.setFragmentTexture(gamma_lut, 1);
+ 
+   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
+-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
+-    encoder.setRenderPipelineState(present_blit_);
+-  } else {
+-    encoder.setRenderPipelineState(present_scale_);
+-  }
++  encoder.setRenderPipelineState(selected_pso);
+   encoder.setViewport({0, 0, width, height, 0, 1});
+   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+   update_fences(encoder);
+   encoder.endEncoding();
++  return true;
++}
++
++WMT::MetalDrawable
++Presenter::encodeCommands(
++    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata, WMT::Texture gamma_lut,
++    std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
++    std::function<void(WMT::RenderCommandEncoder)> &&update_fences
++) {
++  if (unlikely(async_active_.load(std::memory_order_acquire))) {
++    pauseAndDrainAsync(true, false);
++  }
++
++  auto drawable = layer_.nextDrawable();
++  if (!drawable)
++    return drawable;
++  double width = layer_props_.drawable_width;
++  double height = layer_props_.drawable_height;
++
++  if (!encodePresentPass(
++          cmdbuf, drawable.texture(), width, height, backbuffer, metadata, gamma_lut, std::move(wait_fences),
++          std::move(update_fences)
++      )) {
++    bool has_pso = false;
++    {
++      std::lock_guard<dxmt::mutex> lock(pso_mutex_);
++      bool matched = backbuffer && backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height;
++      has_pso = matched ? (bool(present_blit_) || bool(present_scale_)) : bool(present_scale_);
++    }
++    if (!has_pso) {
++      Logger::err("Presenter: direct present has no usable render pipeline state");
++    } else {
++      Logger::err("Presenter: failed to encode direct present pass");
++    }
++    return {};
++  }
+ 
+   return drawable;
+ }
+ 
++Presenter::AsyncPresentEncodeResult
++Presenter::encodeAsyncCommands(
++    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata, WMT::Texture gamma_lut,
++    std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
++    std::function<void(WMT::RenderCommandEncoder)> &&update_fences
++) {
++  uint32_t width = 0;
++  uint32_t height = 0;
++  WMTPixelFormat format = WMTPixelFormatInvalid;
++  uint32_t slot_idx = ~0u;
++  uint64_t generation = 0;
++  WMT::Reference<WMT::Texture> target_texture;
++  bool need_alloc = false;
++
++  {
++    std::unique_lock<dxmt::mutex> lock(async_mutex_);
++    if (async_shutdown_)
++      return {AsyncPresentEncodeStatus::SkippedBusy, {}};
++    if (async_setup_failed_)
++      return {AsyncPresentEncodeStatus::FallbackSync, {}};
++
++    width = static_cast<uint32_t>(layer_props_.drawable_width);
++    height = static_cast<uint32_t>(layer_props_.drawable_height);
++    format = Forget_sRGB(source_format_);
++    if (width == 0 || height == 0 || format == WMTPixelFormatInvalid)
++      return {AsyncPresentEncodeStatus::FallbackSync, {}};
++
++    if (!ensureAsyncThreadLocked())
++      return {AsyncPresentEncodeStatus::FallbackSync, {}};
++
++    if (async_paused_) {
++      async_paused_ = false;
++      async_cv_.notify_all();
++    }
++
++    auto find_free_slot = [&]() -> uint32_t {
++      uint32_t fallback = ~0u;
++      for (uint32_t i = 0; i < kAsyncPresentSlotCount; i++) {
++        if (async_slots_[i].state == AsyncSlotState::Free) {
++          if (async_slots_[i].texture && async_slots_[i].width == width && async_slots_[i].height == height &&
++              async_slots_[i].format == format) {
++            return i;
++          }
++          if (fallback == ~0u)
++            fallback = i;
++        }
++      }
++      return fallback;
++    };
++
++    slot_idx = find_free_slot();
++    if (slot_idx == ~0u)
++      return {AsyncPresentEncodeStatus::SkippedBusy, {}};
++
++    auto &slot = async_slots_[slot_idx];
++    slot.state = AsyncSlotState::Writing;
++    generation = async_generation_;
++    slot.generation = generation;
++    slot.frame_seq = 0;
++
++    if (!slot.texture || slot.width != width || slot.height != height || slot.format != format) {
++      need_alloc = true;
++      slot.texture = nullptr;
++      slot.width = width;
++      slot.height = height;
++      slot.format = format;
++    } else {
++      target_texture = slot.texture;
++    }
++  }
++
++  if (need_alloc) {
++    WMTTextureInfo texture_info{};
++    texture_info.type = WMTTextureType2D;
++    texture_info.pixel_format = format;
++    texture_info.usage = static_cast<WMTTextureUsage>(WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead);
++    texture_info.options = WMTResourceStorageModePrivate;
++    texture_info.width = width;
++    texture_info.height = height;
++    texture_info.depth = 1;
++    texture_info.mipmap_level_count = 1;
++    texture_info.sample_count = 1;
++    texture_info.array_length = 1;
++    target_texture = device_.newTexture(texture_info);
++    if (!target_texture) {
++      ERR("Failed to allocate async present slot texture");
++      cancelAsyncSlot(slot_idx, generation);
++      return {AsyncPresentEncodeStatus::FallbackSync, {}};
++    }
++
++    std::lock_guard<dxmt::mutex> lock(async_mutex_);
++    auto &slot = async_slots_[slot_idx];
++    if (async_shutdown_) {
++      if (slot.state == AsyncSlotState::Writing && slot.generation == generation) {
++        slot.state = AsyncSlotState::Free;
++        slot.width = 0;
++        slot.height = 0;
++        slot.format = WMTPixelFormatInvalid;
++        slot.frame_seq = 0;
++        async_cv_.notify_all();
++        async_idle_cv_.notify_all();
++      }
++      return {AsyncPresentEncodeStatus::SkippedBusy, {}};
++    }
++    slot.texture = target_texture;
++  }
++
++  if (!encodePresentPass(
++          cmdbuf, target_texture, static_cast<double>(width), static_cast<double>(height), backbuffer, metadata,
++          gamma_lut, std::move(wait_fences), std::move(update_fences)
++      )) {
++    cancelAsyncSlot(slot_idx, generation);
++    return {AsyncPresentEncodeStatus::FallbackSync, {}};
++  }
++
++  return {AsyncPresentEncodeStatus::Encoded, AsyncPresentTicket(Rc<Presenter>(this), slot_idx, generation)};
++}
++
++bool
++Presenter::ensureAsyncThreadLocked() {
++  if (async_thread_started_)
++    return present_queue_ != nullptr;
++  if (async_setup_failed_)
++    return false;
++
++  present_queue_ = device_.newCommandQueue(4);
++  if (!present_queue_) {
++    ERR("Failed to create async present command queue");
++    async_setup_failed_ = true;
++    return false;
++  }
++
++#ifdef _WIN32
++  async_thread_ = ::CreateThread(
++      nullptr, 0x100000, Presenter::asyncPresentThreadProc, this, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr
++  );
++  if (async_thread_ == nullptr) {
++    ERR("Failed to create async present thread");
++    present_queue_ = nullptr;
++    async_setup_failed_ = true;
++    return false;
++  }
++#else
++  try {
++    async_thread_ = std::thread([this]() { this->asyncPresentThread(); });
++  } catch (const std::exception &e) {
++    ERR("Failed to create async present thread: ", e.what());
++    present_queue_ = nullptr;
++    async_setup_failed_ = true;
++    return false;
++  } catch (...) {
++    ERR("Failed to create async present thread");
++    present_queue_ = nullptr;
++    async_setup_failed_ = true;
++    return false;
++  }
++
++  if (!async_thread_.joinable()) {
++    ERR("Failed to create async present thread");
++    present_queue_ = nullptr;
++    async_setup_failed_ = true;
++    return false;
++  }
++#endif
++
++  async_thread_started_ = true;
++  async_active_.store(true, std::memory_order_release);
++  return true;
++}
++
++uint32_t
++Presenter::findNewestReadySlotLocked() const {
++  uint32_t best_idx = ~0u;
++  uint64_t best_seq = 0;
++  for (uint32_t i = 0; i < kAsyncPresentSlotCount; i++) {
++    if (async_slots_[i].state == AsyncSlotState::Ready && (best_idx == ~0u || async_slots_[i].frame_seq > best_seq)) {
++      best_seq = async_slots_[i].frame_seq;
++      best_idx = i;
++    }
++  }
++  return best_idx;
++}
++
++void
++Presenter::invalidateAsyncSlotsLocked(bool release_textures) {
++  async_generation_++;
++  bool freed_any = false;
++  for (auto &slot : async_slots_) {
++    if (slot.state == AsyncSlotState::Ready) {
++      slot.state = AsyncSlotState::Free;
++      slot.frame_seq = 0;
++      freed_any = true;
++    }
++    if (release_textures && slot.state == AsyncSlotState::Free) {
++      slot.texture = nullptr;
++      slot.width = 0;
++      slot.height = 0;
++      slot.format = WMTPixelFormatInvalid;
++    }
++  }
++  if (freed_any)
++    async_cv_.notify_all();
++}
++
++void
++Presenter::drainAsyncPresent(bool invalidate_slots, bool release_textures) {
++  std::unique_lock<dxmt::mutex> lock(async_mutex_);
++  if (invalidate_slots)
++    invalidateAsyncSlotsLocked(release_textures);
++  async_idle_cv_.wait(lock, [&]() { return !async_presenting_; });
++}
++
++void
++Presenter::pauseAndDrainAsync(bool invalidate_slots, bool release_textures) {
++  std::unique_lock<dxmt::mutex> lock(async_mutex_);
++  async_paused_ = true;
++  if (invalidate_slots)
++    invalidateAsyncSlotsLocked(release_textures);
++  async_backoff_cv_.notify_all();
++  async_idle_cv_.wait(lock, [&]() { return !async_presenting_; });
++}
++
++void
++Presenter::publishAsyncSlot(uint32_t slot_idx, uint64_t generation) {
++  if (slot_idx >= kAsyncPresentSlotCount)
++    return;
++
++  std::lock_guard<dxmt::mutex> lock(async_mutex_);
++  auto &slot = async_slots_[slot_idx];
++  if (slot.state != AsyncSlotState::Writing || slot.generation != generation)
++    return;
++
++  if (async_shutdown_ || async_paused_ || async_setup_failed_ || generation != async_generation_) {
++    slot.state = AsyncSlotState::Free;
++    slot.frame_seq = 0;
++    if (generation != async_generation_) {
++      slot.texture = nullptr;
++      slot.width = 0;
++      slot.height = 0;
++      slot.format = WMTPixelFormatInvalid;
++    }
++    async_cv_.notify_all();
++    async_idle_cv_.notify_all();
++    return;
++  }
++
++  for (uint32_t i = 0; i < kAsyncPresentSlotCount; i++) {
++    if (i != slot_idx && async_slots_[i].state == AsyncSlotState::Ready) {
++      async_slots_[i].state = AsyncSlotState::Free;
++      async_slots_[i].frame_seq = 0;
++    }
++  }
++
++  slot.state = AsyncSlotState::Ready;
++  slot.frame_seq = ++async_frame_seq_;
++  async_cv_.notify_all();
++  async_idle_cv_.notify_all();
++}
++
+ void
+-Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable) {
++Presenter::cancelAsyncSlot(uint32_t slot_idx, uint64_t generation) {
++  if (slot_idx >= kAsyncPresentSlotCount)
++    return;
++
++  std::lock_guard<dxmt::mutex> lock(async_mutex_);
++  auto &slot = async_slots_[slot_idx];
++  if (slot.state != AsyncSlotState::Writing || slot.generation != generation)
++    return;
++
++  slot.state = AsyncSlotState::Free;
++  slot.frame_seq = 0;
++  if (generation != async_generation_) {
++    slot.texture = nullptr;
++    slot.width = 0;
++    slot.height = 0;
++    slot.format = WMTPixelFormatInvalid;
++  }
++  async_cv_.notify_all();
++  async_idle_cv_.notify_all();
++}
++
++void
++Presenter::beginD3D12Present() {
++  std::lock_guard<dxmt::mutex> lock(async_mutex_);
++  inflight_d3d12_presents_.fetch_add(1, std::memory_order_release);
++}
++
++void
++Presenter::endD3D12Present() {
++  std::lock_guard<dxmt::mutex> lock(async_mutex_);
++  if (inflight_d3d12_presents_.fetch_sub(1, std::memory_order_acq_rel) == 1)
++    async_idle_cv_.notify_all();
++}
++
++#ifdef _WIN32
++DWORD WINAPI
++Presenter::asyncPresentThreadProc(void *arg) {
++  reinterpret_cast<Presenter *>(arg)->asyncPresentThread();
++  return 0;
++}
++#endif
++
++void
++Presenter::asyncPresentThread() {
++  env::setThreadName("dxmt-async-present");
++  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++
++  constexpr uint32_t kNilDrawableBackoffMinMs = 4u;
++  constexpr uint32_t kNilDrawableBackoffMaxMs = 32u;
++  uint32_t nil_drawable_backoff_ms = kNilDrawableBackoffMinMs;
++
++  for (;;) {
++    {
++      std::unique_lock<dxmt::mutex> lock(async_mutex_);
++      async_cv_.wait(lock, [&]() {
++        if (async_shutdown_)
++          return true;
++        if (async_paused_ || async_pause_depth_ > 0 || async_setup_failed_)
++          return false;
++        return findNewestReadySlotLocked() != ~0u;
++      });
++
++      if (async_shutdown_)
++        break;
++
++      async_presenting_ = true;
++    }
++
++    auto pool = WMT::MakeAutoreleasePool();
++    auto drawable = layer_.nextDrawable();
++    bool got_drawable = static_cast<bool>(drawable);
++    if (got_drawable) {
++      nil_drawable_backoff_ms = kNilDrawableBackoffMinMs;
++    }
++
++    uint32_t slot_idx = ~0u;
++    WMT::Reference<WMT::Texture> src_texture;
++    uint32_t src_width = 0;
++    uint32_t src_height = 0;
++    WMTPixelFormat src_format = WMTPixelFormatInvalid;
++    WMT::Reference<WMT::CommandQueue> present_queue;
++
++    {
++      std::lock_guard<dxmt::mutex> lock(async_mutex_);
++      if (!async_shutdown_ && !async_paused_ && async_pause_depth_ == 0 && !async_setup_failed_ && drawable) {
++        slot_idx = findNewestReadySlotLocked();
++        if (slot_idx != ~0u) {
++          auto &slot = async_slots_[slot_idx];
++          slot.state = AsyncSlotState::Presenting;
++          src_texture = slot.texture;
++          src_width = slot.width;
++          src_height = slot.height;
++          src_format = slot.format;
++          present_queue = present_queue_;
++        }
++      }
++    }
++
++    bool present_encoder_failed = false;
++    if (slot_idx != ~0u) {
++      auto drawable_tex = drawable.texture();
++      if (drawable_tex && src_texture && present_queue && drawable_tex.width() == src_width &&
++          drawable_tex.height() == src_height && drawable_tex.pixelFormat() == src_format) {
++        auto cmdbuf = present_queue.commandBuffer();
++        if (!cmdbuf) {
++          ERR("Failed to create async present command buffer");
++          present_encoder_failed = true;
++        } else {
++          auto blit = cmdbuf.blitCommandEncoder();
++          if (!blit) {
++            ERR("Failed to create async present blit command encoder");
++            present_encoder_failed = true;
++          } else {
++            struct wmtcmd_blit_copy_from_texture_to_texture copy_cmd{};
++            copy_cmd.type = WMTBlitCommandCopyFromTextureToTexture;
++            copy_cmd.next.set(nullptr);
++            copy_cmd.src = src_texture;
++            copy_cmd.src_slice = 0;
++            copy_cmd.src_level = 0;
++            copy_cmd.src_origin = {0, 0, 0};
++            copy_cmd.src_size = {src_width, src_height, 1};
++            copy_cmd.dst = drawable_tex;
++            copy_cmd.dst_slice = 0;
++            copy_cmd.dst_level = 0;
++            copy_cmd.dst_origin = {0, 0, 0};
++            blit.encodeCommands(reinterpret_cast<const wmtcmd_blit_nop *>(&copy_cmd));
++            blit.endEncoding();
++
++            cmdbuf.presentDrawable(drawable);
++            cmdbuf.commit();
++            if (cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
++              cmdbuf.waitUntilCompleted();
++            }
++            if (cmdbuf.status() == WMTCommandBufferStatusError) {
++              ERR("Async present command buffer error: ", cmdbuf.error().description().getUTF8String());
++            }
++          }
++        }
++      }
++    }
++
++    src_texture = nullptr;
++    present_queue = nullptr;
++    pool = nullptr;
++
++    {
++      std::unique_lock<dxmt::mutex> lock(async_mutex_);
++      if (present_encoder_failed) {
++        async_setup_failed_ = true;
++        invalidateAsyncSlotsLocked(false);
++      }
++      if (slot_idx != ~0u) {
++        auto &slot = async_slots_[slot_idx];
++        if (slot.state == AsyncSlotState::Presenting) {
++          slot.state = AsyncSlotState::Free;
++          slot.frame_seq = 0;
++          if (slot.generation != async_generation_) {
++            slot.texture = nullptr;
++            slot.width = 0;
++            slot.height = 0;
++            slot.format = WMTPixelFormatInvalid;
++          }
++        }
++      }
++      async_presenting_ = false;
++      async_cv_.notify_all();
++      async_idle_cv_.notify_all();
++
++      if (!got_drawable && !async_shutdown_ && !async_paused_ && async_pause_depth_ == 0 && !async_setup_failed_) {
++        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(nil_drawable_backoff_ms);
++        while (!async_shutdown_ && !async_paused_ && async_pause_depth_ == 0 && !async_setup_failed_) {
++          auto now = std::chrono::steady_clock::now();
++          if (now >= deadline)
++            break;
++          auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
++          if (remaining.count() <= 0)
++            remaining = std::chrono::milliseconds(1);
++          async_backoff_cv_.wait_for(lock, remaining);
++        }
++        nil_drawable_backoff_ms = std::min(nil_drawable_backoff_ms * 2u, kNilDrawableBackoffMaxMs);
++      }
++    }
++  }
++}
++
++void
++Presenter::buildRenderPipelineState(
++    bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable, bool build_blit, bool build_scale
++) {
+   auto pool = WMT::MakeAutoreleasePool();
+ 
+   auto library = lib_.getLibrary();
+@@ -213,22 +965,76 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_
+   constants[5].index = kPresentFCIndex_GammaEnabled;
+ 
+   WMT::Reference<WMT::Error> error;
++  WMT::Reference<WMT::RenderPipelineState> new_blit;
++  WMT::Reference<WMT::RenderPipelineState> new_scale;
+   auto vs_present_quad = library.newFunction("vs_present_quad");
+-  auto fs_present_quad = library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
+-
+-  constants[0].data.set(&false_data);
+-  auto fs_present_quad_scaled =
+-      library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
+-  {
++  if (!vs_present_quad) {
++    Logger::err("Presenter: failed to load vertex function vs_present_quad");
++  } else {
+     WMTRenderPipelineInfo present_pipeline;
+     WMT::InitializeRenderPipelineInfo(present_pipeline);
+     present_pipeline.colors[0].pixel_format = layer_props_.pixel_format;
+     present_pipeline.vertex_function = vs_present_quad;
+-    present_pipeline.fragment_function = fs_present_quad;
+-    present_blit_ = device_.newRenderPipelineState(present_pipeline, error);
+-    present_pipeline.fragment_function = fs_present_quad_scaled;
+-    present_scale_ = device_.newRenderPipelineState(present_pipeline, error);
++
++    if (build_blit) {
++      error = nullptr;
++      constants[0].data.set(&true_data);
++      auto fs_present_quad =
++          library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
++      if (!fs_present_quad) {
++        Logger::err(str::format(
++            "Presenter: failed to specialize blit fragment shader: ",
++            error ? error.description().getUTF8String() : std::string("unknown error")
++        ));
++      } else {
++        error = nullptr;
++        present_pipeline.fragment_function = fs_present_quad;
++        new_blit = device_.newRenderPipelineState(present_pipeline, error);
++        if (!new_blit) {
++          Logger::err(str::format(
++              "Presenter: failed to build blit render pipeline state: ",
++              error ? error.description().getUTF8String() : std::string("unknown error")
++          ));
++        }
++      }
++    }
++    if (build_scale) {
++      error = nullptr;
++      constants[0].data.set(&false_data);
++      auto fs_present_quad_scaled =
++          library.newFunctionWithConstants("fs_present_quad", constants, std::size(constants), error);
++      if (!fs_present_quad_scaled) {
++        Logger::err(str::format(
++            "Presenter: failed to specialize scale fragment shader: ",
++            error ? error.description().getUTF8String() : std::string("unknown error")
++        ));
++      } else {
++        error = nullptr;
++        present_pipeline.fragment_function = fs_present_quad_scaled;
++        new_scale = device_.newRenderPipelineState(present_pipeline, error);
++        if (!new_scale) {
++          Logger::err(str::format(
++              "Presenter: failed to build scale render pipeline state: ",
++              error ? error.description().getUTF8String() : std::string("unknown error")
++          ));
++        }
++      }
++    }
++  }
++
++  WMT::Reference<WMT::RenderPipelineState> old_blit;
++  WMT::Reference<WMT::RenderPipelineState> old_scale;
++  {
++    std::lock_guard<dxmt::mutex> lock(pso_mutex_);
++    if (build_blit) {
++      old_blit = std::move(present_blit_);
++      present_blit_ = std::move(new_blit);
++    }
++    if (build_scale) {
++      old_scale = std::move(present_scale_);
++      present_scale_ = std::move(new_scale);
++    }
+   }
+ }
+ 
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
+index 77eb35c..7930183 100644
+--- a/src/dxmt/dxmt_presenter.hpp
++++ b/src/dxmt/dxmt_presenter.hpp
+@@ -1,10 +1,18 @@
+ #pragma once
+ #include "Metal.hpp"
+ #include "dxmt_command.hpp"
+-#include "rc/util_rc.hpp"
++#include "rc/util_rc_ptr.hpp"
++#include "thread.hpp"
+ #include "util_cpu_fence.hpp"
+ #include "winemetal.h"
++#include <array>
+ #include <atomic>
++#include <cstdint>
++#include <functional>
++#ifndef _WIN32
++#include <thread>
++#endif
++#include <utility>
+ 
+ namespace dxmt {
+ 
+@@ -15,6 +23,7 @@ struct DXMTPresentMetadata {
+ };
+ 
+ constexpr uint32_t DXMT_GAMMA_CP_COUNT = 1024;
++constexpr uint32_t kAsyncPresentSlotCount = 5;
+ 
+ struct DXMTGammaRamp {
+   float red[DXMT_GAMMA_CP_COUNT];
+@@ -23,12 +32,109 @@ struct DXMTGammaRamp {
+   uint64_t version;
+ };
+ 
+-class Presenter : public RcObject {
++class Presenter;
++
++struct AsyncPresentTicket {
++  Rc<Presenter> presenter;
++  uint32_t slot = ~0u;
++  uint64_t generation = 0;
++
++  AsyncPresentTicket() = default;
++  AsyncPresentTicket(Rc<Presenter> presenter, uint32_t slot, uint64_t generation) :
++      presenter(std::move(presenter)),
++      slot(slot),
++      generation(generation) {}
++  AsyncPresentTicket(const AsyncPresentTicket &) = delete;
++  AsyncPresentTicket &operator=(const AsyncPresentTicket &) = delete;
++  AsyncPresentTicket(AsyncPresentTicket &&other) noexcept :
++      presenter(std::move(other.presenter)),
++      slot(other.slot),
++      generation(other.generation) {
++    other.slot = ~0u;
++    other.generation = 0;
++  }
++  AsyncPresentTicket &operator=(AsyncPresentTicket &&other) noexcept {
++    if (this != &other) {
++      cancel();
++      presenter = std::move(other.presenter);
++      slot = other.slot;
++      generation = other.generation;
++      other.slot = ~0u;
++      other.generation = 0;
++    }
++    return *this;
++  }
++  ~AsyncPresentTicket() {
++    cancel();
++  }
++
++  explicit operator bool() const {
++    return presenter.ptr() != nullptr && slot != ~0u;
++  }
++
++  void publish();
++  void cancel();
++};
++
++struct AsyncD3D12PresentGuard {
++  Rc<Presenter> presenter;
++
++  AsyncD3D12PresentGuard() = default;
++  explicit AsyncD3D12PresentGuard(Rc<Presenter> presenter);
++  AsyncD3D12PresentGuard(const AsyncD3D12PresentGuard &) = delete;
++  AsyncD3D12PresentGuard &operator=(const AsyncD3D12PresentGuard &) = delete;
++  AsyncD3D12PresentGuard(AsyncD3D12PresentGuard &&other) noexcept :
++      presenter(std::move(other.presenter)) {}
++  AsyncD3D12PresentGuard &operator=(AsyncD3D12PresentGuard &&other) noexcept {
++    if (this != &other) {
++      reset();
++      presenter = std::move(other.presenter);
++    }
++    return *this;
++  }
++  ~AsyncD3D12PresentGuard() {
++    reset();
++  }
++
++  explicit operator bool() const {
++    return presenter.ptr() != nullptr;
++  }
++
++  void reset();
++};
++
++class Presenter {
+ public:
++  enum class AsyncPresentEncodeStatus : uint8_t {
++    Encoded,
++    SkippedBusy,
++    FallbackSync,
++  };
++
++  struct AsyncPresentEncodeResult {
++    AsyncPresentEncodeStatus status = AsyncPresentEncodeStatus::FallbackSync;
++    AsyncPresentTicket ticket;
++  };
++
++  static bool isAsyncPresentEnabled();
++
++  void incRef();
++  void decRef();
++
+   Presenter(
+       WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count
+   );
+ 
++  ~Presenter();
++
++  bool isAsyncActive() const;
++
++  bool hasPendingD3D12Presents() const;
++
++  void waitForD3D12PresentsIdle();
++
++  void shutdown();
++
+   bool changeLayerProperties(
+       WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
+   );
+@@ -42,17 +148,22 @@ public:
+   class PresentState {
+   public:
+     DXMTPresentMetadata metadata;
++    WMT::Reference<WMT::Texture> gamma_lut;
+     uint64_t frame_id;
+     Presenter *presenter;
+-    PresentState(DXMTPresentMetadata metadata, uint64_t frame_id, Presenter *presenter) :
++    PresentState(
++        DXMTPresentMetadata metadata, WMT::Reference<WMT::Texture> gamma_lut, uint64_t frame_id, Presenter *presenter
++    ) :
+         metadata(metadata),
++        gamma_lut(std::move(gamma_lut)),
+         frame_id(frame_id),
+         presenter(presenter) {}
+     PresentState(const PresentState &copy) = delete;
+-    PresentState(PresentState &&move)  {
+-      metadata = move.metadata;
+-      frame_id = move.frame_id;
+-      presenter = move.presenter;
++    PresentState(PresentState &&move) :
++        metadata(move.metadata),
++        gamma_lut(std::move(move.gamma_lut)),
++        frame_id(move.frame_id),
++        presenter(move.presenter) {
+       move.presenter = nullptr;
+     };
+     ~PresentState() {
+@@ -66,14 +177,68 @@ public:
+   PresentState synchronizeLayerProperties();
+ 
+   WMT::MetalDrawable encodeCommands(
+-      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
++      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata, WMT::Texture gamma_lut,
++      std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
++      std::function<void(WMT::RenderCommandEncoder)> &&update_fences
++  );
++
++  AsyncPresentEncodeResult encodeAsyncCommands(
++      WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata, WMT::Texture gamma_lut,
+       std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+       std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+   );
+ 
+ private:
+-  void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
++  friend struct AsyncPresentTicket;
++  friend struct AsyncD3D12PresentGuard;
++
++  enum class AsyncSlotState : uint8_t {
++    Free,
++    Writing,
++    Ready,
++    Presenting,
++  };
++
++  struct AsyncSlot {
++    WMT::Reference<WMT::Texture> texture;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    WMTPixelFormat format = WMTPixelFormatInvalid;
++    AsyncSlotState state = AsyncSlotState::Free;
++    uint64_t generation = 0;
++    uint64_t frame_seq = 0;
++  };
+ 
++  class AsyncPauseGuard;
++
++  WMT::Reference<WMT::Texture> createGammaLutTexture();
++
++  void buildRenderPipelineState(
++      bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable, bool build_blit = true, bool build_scale = true
++  );
++
++  bool encodePresentPass(
++      WMT::CommandBuffer cmdbuf, WMT::Texture target, double width, double height, WMT::Texture backbuffer,
++      DXMTPresentMetadata metadata, WMT::Texture gamma_lut,
++      std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
++      std::function<void(WMT::RenderCommandEncoder)> &&update_fences
++  );
++
++  bool ensureAsyncThreadLocked();
++  uint32_t findNewestReadySlotLocked() const;
++  void invalidateAsyncSlotsLocked(bool release_textures);
++  void drainAsyncPresent(bool invalidate_slots, bool release_textures);
++  void pauseAndDrainAsync(bool invalidate_slots, bool release_textures);
++  void publishAsyncSlot(uint32_t slot_idx, uint64_t generation);
++  void cancelAsyncSlot(uint32_t slot_idx, uint64_t generation);
++  void beginD3D12Present();
++  void endD3D12Present();
++#ifdef _WIN32
++  static DWORD WINAPI asyncPresentThreadProc(void *arg);
++#endif
++  void asyncPresentThread();
++
++  std::atomic<uint32_t> refcount_ = 0u;
+   WMT::Device device_;
+   WMT::MetalLayer layer_;
+   InternalCommandLibrary &lib_;
+@@ -89,11 +254,35 @@ private:
+   WMTEDRValue display_edr_value_{0.0, 1.0};
+   uint64_t gamma_version_ = 0;
+   std::array<float, DXMT_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;
++  dxmt::mutex gamma_lut_mutex_;
+   WMT::Reference<WMT::Texture> gamma_lut_texture_;
++  dxmt::mutex pso_mutex_;
+   WMT::Reference<WMT::RenderPipelineState> present_blit_;
+   WMT::Reference<WMT::RenderPipelineState> present_scale_;
+   std::atomic_flag pso_valid = 0;
+   uint64_t frame_requested_ = 0;
+   CpuFence frame_presented_ = 0;
++
++  std::atomic_bool async_active_{false};
++  std::atomic<uint32_t> inflight_d3d12_presents_{0};
++  mutable dxmt::mutex async_mutex_;
++  dxmt::condition_variable async_cv_;
++  dxmt::condition_variable async_backoff_cv_;
++  dxmt::condition_variable async_idle_cv_;
++  std::array<AsyncSlot, kAsyncPresentSlotCount> async_slots_;
++  uint64_t async_generation_ = 1;
++  uint64_t async_frame_seq_ = 0;
++  uint32_t async_pause_depth_ = 0;
++  bool async_thread_started_ = false;
++  bool async_setup_failed_ = false;
++  bool async_paused_ = false;
++  bool async_presenting_ = false;
++  bool async_shutdown_ = false;
++  WMT::Reference<WMT::CommandQueue> present_queue_;
++#ifdef _WIN32
++  HANDLE async_thread_ = nullptr;
++#else
++  std::thread async_thread_;
++#endif
+ };
+ } // namespace dxmt
+\ No newline at end of file
+-- 
+2.56.1
+
