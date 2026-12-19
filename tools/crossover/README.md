@@ -368,6 +368,21 @@ zero-copy single-queue latest-frame supersession
 instructions, installation routes, and the full 18-case Apple M4 benchmark
 results.
 
+## OpenGL & OpenGL ES on macOS (Mesa Zink WGL & Google ANGLE Metal)
+
+- **CrossOver 26.3 (`x86_64` MoltenVK 1.4.3):** MoltenVK 1.4.3 explicitly sets
+  `robustness2Features->nullDescriptor = false`, which Mesa 27 Zink requires, so
+  `apply_crossover.sh` intentionally does not ship a MoltenVK Zink backend.
+- **Mach9 v0.8.0+ (arm64 Wine + KosmicKrisp):** Mesa KosmicKrisp supports
+  `nullDescriptor = true` and runs HedgehogWSI's patched Mesa Zink WGL DLL pair
+  (`opengl32.dll` + `libgallium_wgl.dll`, both `x64` and `32-bit WoW64`) at
+  `3,217-3,255 FPS` (`26.7x-27.1x` over stock `120.3 FPS`, VSync ON intact at
+  `119.9 FPS`). See [`../../upstream/zink/README.md`](../../upstream/zink/README.md).
+- **Native macOS OpenGL ES 2.0 / 3.0 & EGL:** Use HedgehogWSI's patched Google
+  ANGLE Metal backend (`ANGLE_METAL_ASYNC_PRESENT=1`, verified at `7,185.59 FPS`
+  / `59.9x` with 0 Metal validation errors). See
+  [`../../upstream/angle/README.md`](../../upstream/angle/README.md).
+
 ## Interpretation and Limits
 
 - These are producer-side throughput and present-call latency measurements. A

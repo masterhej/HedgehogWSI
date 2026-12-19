@@ -4,18 +4,19 @@
 
 # HedgehogWSI
 
-**Low-latency macOS presentation, JIT frame pacing, and raw mouse input for Vulkan, DirectX 8/9/10/11/12, and Metal on Apple Silicon.**
+**Low-latency macOS presentation, JIT frame pacing, and raw mouse input for Vulkan, DirectX 8/9/10/11/12, OpenGL / OpenGL ES, and Metal on Apple Silicon.**
 
 [![Release](https://img.shields.io/github/v/release/masterhej/HedgehogWSI?style=for-the-badge&logo=github&label=Release&color=22d3ee&labelColor=0f172a)](https://github.com/masterhej/HedgehogWSI/releases)
 [![macOS Apple Silicon](https://img.shields.io/badge/Apple_Silicon-M1%20--%20M4%20arm64-10b981?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a)](#verified-apple-m4-benchmarks)
 [![Metal 3 & 4](https://img.shields.io/badge/Metal-3%20%26%204-38bdf8?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a)](#architecture-overview)
 [![Vulkan 1.4](https://img.shields.io/badge/Vulkan-MoltenVK%20%26%20KosmicKrisp-ef4444?style=for-the-badge&logo=vulkan&logoColor=white&labelColor=0f172a)](#2-native-macos-vulkan--real-3d-games)
+[![OpenGL & ES 3.0](https://img.shields.io/badge/OpenGL%20%26%20ES_3.0-ANGLE%20%26%20Mesa_Zink-22c55e?style=for-the-badge&logo=opengl&logoColor=white&labelColor=0f172a)](#3-opengl--opengl-es-30-angle-metal--mesa-zink)
 [![DirectX 8/9/9Ex](https://img.shields.io/badge/DirectX_8%2F9%2F9Ex-mtld3d%20%26%20WineD3D-06b6d4?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a)](#1-directx-8--9--10--11--windows-vulkan)
 [![DirectX 10/11/12](https://img.shields.io/badge/DirectX_10%2F11%2F12-DXMT%20%26%20DXVK-a78bfa?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a)](#1-directx-8--9--10--11--windows-vulkan)
 
 [![CrossOver & Mach9](https://img.shields.io/badge/Wine-CrossOver%2026%2B%20%26%20Mach9-f59e0b?style=for-the-badge&labelColor=0f172a)](tools/crossover/README.md)
 [![Apple M4 Verified](https://img.shields.io/badge/Apple_M4-Up%20to%2071.7x%20Verified-10b981?style=for-the-badge&labelColor=0f172a)](#verified-apple-m4-benchmarks)
-[![VSync FIFO Intact](https://img.shields.io/badge/VSync_FIFO-Intact%20%7C%20--72%25%20Stall-34d399?style=for-the-badge&labelColor=0f172a)](#3-stall-elimination-vsync-on-jit-pacing--heavy-gpu-1-lows)
+[![VSync FIFO Intact](https://img.shields.io/badge/VSync_FIFO-Intact%20%7C%20--72%25%20Stall-34d399?style=for-the-badge&labelColor=0f172a)](#4-stall-elimination-vsync-on-jit-pacing--heavy-gpu-1-lows)
 [![Languages](https://img.shields.io/badge/Stack-C11%20%7C%20ObjC%2B%2B%20%7C%20Rust-64748b?style=for-the-badge&labelColor=0f172a)](#repository-structure)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22d3ee?style=for-the-badge&labelColor=0f172a)](LICENSE)
 
@@ -32,31 +33,32 @@
 
 <br/>
 
-![HedgehogWSI: Low-Latency macOS Gaming Presentation for Vulkan, DirectX 8-12 & Metal](docs/assets/hedgehogwsi-explainer.png)
+![HedgehogWSI: Low-Latency macOS Gaming Presentation for Vulkan, DirectX 8-12, OpenGL & Metal](docs/assets/hedgehogwsi-explainer.png)
 
 ---
 
 ## Origin Story: Built for SHADOWFRAG
 
-HedgehogWSI was originally engineered in-house for our own macOS renderer powering **[SHADOWFRAG](https://shadowfrag.com)**, a high-speed competitive arena shooter where every millisecond of input latency and 1% low stability directly affects gunfights. While bringing SHADOWFRAG to Apple Silicon, we hit a wall that affects Vulkan and DirectX games across macOS: even with VSync disabled, Core Animation's 3-drawable queue locked presentation at 120 FPS and stalled the game loop for 6-8 ms on every single frame.
+HedgehogWSI was originally engineered in-house for our own macOS renderer powering **[SHADOWFRAG](https://shadowfrag.com)**, a high-speed competitive arena shooter where every millisecond of input latency and 1% low stability directly affects gunfights. While bringing SHADOWFRAG to Apple Silicon, we hit a wall that affects Vulkan, DirectX, and OpenGL games across macOS: even with VSync disabled, Core Animation's 3-drawable queue locked presentation at 120 FPS and stalled the game loop for 6-8 ms on every single frame.
 
-Once we built decoupled latest-frame presentation, pre-input JIT frame pacing, and raw uncoalesced mouse input to achieve competitive responsiveness in **[SHADOWFRAG](https://shadowfrag.com)**, it was obvious the exact same compositor bottleneck was holding back the rest of macOS gaming across native Vulkan, CrossOver, and Mach9. Rather than keeping that work private inside one game engine, we extracted our entire presentation, pacing, and raw-input stack into this standalone, engine-independent MIT project, along with clean opt-in upstream patches for **MoltenVK**, **Mesa KosmicKrisp**, **mtld3d**, **DXMT**, and **SDL3**.
+Once we built decoupled latest-frame presentation, pre-input JIT frame pacing, and raw uncoalesced mouse input to achieve competitive responsiveness in **[SHADOWFRAG](https://shadowfrag.com)**, it was obvious the exact same compositor bottleneck was holding back the rest of macOS gaming across native Vulkan, OpenGL / OpenGL ES, CrossOver, and Mach9. Rather than keeping that work private inside one game engine, we extracted our entire presentation, pacing, and raw-input stack into this standalone, engine-independent MIT project, along with clean opt-in upstream patches for **MoltenVK**, **Mesa KosmicKrisp**, **Mesa Zink WGL**, **Google ANGLE Metal**, **mtld3d**, **DXMT**, and **SDL3**.
 
 ---
 
 ## What Is HedgehogWSI?
 
-If you play Vulkan or DirectX games on an Apple Silicon Mac, you have probably noticed that **even with VSync turned OFF**, fast games frequently lock to **120 FPS** and feel slightly delayed compared to Windows or Linux.
+If you play Vulkan, DirectX, or OpenGL games on an Apple Silicon Mac, you have probably noticed that **even with VSync turned OFF**, fast games frequently lock to **120 FPS** and feel slightly delayed compared to Windows or Linux.
 
 That happens inside macOS's window compositor (**Core Animation** / `CAMetalLayer`):
 
 1. **The Bottleneck:** macOS allocates at most **3 screen drawables** per window. When a game finishes rendering a frame in `<1 ms`, stock drivers call `[CAMetalLayer nextDrawable]` on the render or present path and **freeze the game loop for 6-8 ms** waiting for Core Animation to recycle a drawable.
    - In **stock MoltenVK**, that stall hides inside `vkQueueSubmit` (`5.4-6.5 ms`).
    - In **stock Mesa KosmicKrisp**, that stall blocks `vkAcquireNextImageKHR` (`5.8-8.1 ms`).
-   - In **stock `mtld3d` / DXMT / WineD3D**, that stall blocks `Present()` (`7.9-8.3 ms`).
+   - In **stock `mtld3d` / DXMT / WineD3D / ANGLE / Zink**, that stall blocks `Present()` or `SwapBuffers()` (`7.9-8.8 ms`).
    - Either way, your mouse input and rendered frame sit trapped in a queue for **8-16 ms** before scanout.
 2. **How HedgehogWSI Fixes Uncapped Presentation (`VSync OFF`):** Instead of blocking the producer on Core Animation's 3-drawable limit, HedgehogWSI's opt-in presenters let your game render freely while superseding older unshown frames, displaying only the **freshest completed frame** (`<1 ms` old) the instant macOS hands out a drawable:
-   - **MoltenVK, Mesa KosmicKrisp, DXMT & `libhedgehog`:** bounded mutex/condvar **asynchronous latest-completed-frame Metal presenter** using a private texture ring and dedicated presenter thread.
+   - **MoltenVK, Mesa KosmicKrisp, Google ANGLE Metal, DXMT & `libhedgehog`:** bounded mutex/condvar **asynchronous latest-completed-frame Metal presenter** using a private texture ring and dedicated presenter thread.
+   - **Mesa Zink WGL:** wires `wglSwapIntervalEXT(0)` cleanly into kopper `VK_PRESENT_MODE_IMMEDIATE_KHR` (and `>= 1` into `FIFO`) so Windows OpenGL x64 and 32-bit WoW64 games unlock directly onto HedgehogWSI KosmicKrisp without Mesa's legacy CPU sleep hack.
    - **`mtld3d` (DirectX 8 / 9 / 9Ex):** **zero-copy single-queue latest-frame supersession + post-`nextDrawable` late-latch** (`present.immediateLatest = true`), requiring **0 new threads, 0 new `MTLCommandQueue`s, 0 extra VRAM rings, and 0 steady-state per-frame blits**.
 3. **How HedgehogWSI Fixes VSync ON (`FIFO`):** HedgehogWSI **never breaks VSync** or silently drops `FIFO` frames. Its **Just-In-Time (JIT) Frame Pacer** learns your display cadence and sleeps *before* input sampling, cutting post-input wait by **-66.8% to -72.2%** at locked `120.0 FPS`.
 4. **Raw Mouse Input & Scheduling:** Includes capture-scoped uncoalesced macOS mouse input (`CGEvent` / `GCMouse` with scroll-wheel protection) and `QOS_CLASS_USER_INTERACTIVE` / `NSActivityLatencyCritical` scheduling helpers.
@@ -79,6 +81,8 @@ Pick the row that matches your game and runtime:
 | **Windows Vulkan** | **CrossOver 26.3+** | [`apply_crossover.sh --backend moltenvk`](tools/crossover/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `119.5 -> 7,883 FPS` (**66.0x**) |
 | **Native macOS Vulkan** *(Metal 4, highest 1% lows)* | Apple Silicon **macOS 26+** | [`upstream/kosmickrisp/`](upstream/kosmickrisp/README.md) | `MESA_VK_WSI_METAL_DECOUPLED=true` | `120 -> 2,785 FPS` (**23.2x**) |
 | **Native macOS Vulkan** *(universal Metal 3, macOS 13+)* | Apple Silicon **macOS 13+** | [`upstream/moltenvk/`](upstream/moltenvk/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `120 -> 3,173 FPS` (**26.4x**) |
+| **Native macOS OpenGL ES 2.0 / 3.0 & EGL** *(Google ANGLE)* | Apple Silicon **macOS 13+** | [`upstream/angle/`](upstream/angle/README.md) (`ANGLE Metal`) | `ANGLE_METAL_ASYNC_PRESENT=1` | `120.0 -> 7,186 FPS` (**59.9x**) |
+| **Windows OpenGL (WGL)** *(32-bit WoW64 & 64-bit via Zink)* | **Mach9 v0.8.0+** *(arm64 Wine + KosmicKrisp)* | [`upstream/zink/`](upstream/zink/README.md) + [`upstream/kosmickrisp/`](upstream/kosmickrisp/README.md) | `MESA_VK_WSI_METAL_DECOUPLED=true` | `120.3 -> 3,255 FPS` (**27.1x**) |
 | **VSync ON (`FIFO`) Pacing / Telemetry / Raw Input** | Any macOS Vulkan or SDL3 app | `libhedgehog` + `VK_LAYER_HEDGEHOG_macos_latency` + [`upstream/sdl3/`](upstream/sdl3/README.md) | Explicit SDK / Layer / SDL hints | **-72.2%** post-input stall |
 
 ---
@@ -151,7 +155,30 @@ Every chart and table below comes directly from live **Apple M4 Mac mini** hardw
 
 ---
 
-### 3. Stall Elimination, VSync ON JIT Pacing & Heavy GPU 1% Lows
+### 3. OpenGL & OpenGL ES 3.0 (ANGLE Metal & Mesa Zink)
+
+![OpenGL and OpenGL ES 3.0 on Apple M4 (ANGLE Metal & Mesa Zink WGL)](docs/assets/chart-opengl-macos.svg)
+
+<details>
+<summary><b>Expand full verified OpenGL & OpenGL ES 3.0 tables (ANGLE Metal 9 cases + Mesa Zink WGL 11 cases)</b></summary>
+
+| Workload (`1280x720`, Live Apple M4) | Stock (Core Animation Cap) | **HedgehogWSI Patched** | Gain / Correctness |
+| --- | ---: | ---: | --- |
+| **Native ANGLE Metal** OpenGL ES 3.0 Uncapped (`fill=4`) | `119.96 FPS` *(1% low `80.08`, p50 `8.789 ms`)* | **`7,185.59 FPS`** *(1% low `1,892.07`, p50 `0.123 ms`, swap `0.020 ms`)* | **59.9x FPS**, **23.6x 1% low**, `glReadPixels=PASS` |
+| **Native ANGLE Metal** Heavy GPU (`fill=64`) | `119.97 FPS` *(1% low `77.36`, p50 `8.777 ms`)* | **`1,844.11 FPS`** *(1% low `848.25`, p50 `0.506 ms`)* | **15.4x FPS**, **11.0x 1% low** |
+| **Native ANGLE Metal** Resize Stress (`every 25 frames`) | `119.94 FPS` *(p50 `8.806 ms`)* | **`1,498.02 FPS`** *(3,751 frames, 150 resizes)* | **12.5x FPS**, 0 crashes |
+| **Native ANGLE Metal** Validation (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`) | - | **`876.87 FPS`** *(88 resizes, `glReadPixels=PASS`)* | **0 Metal errors, 0 warnings** |
+| **Native ANGLE Metal** VSync ON (`eglSwapInterval(1)`) | `119.98 FPS` *(p50 `8.764 ms`)* | **`119.93 FPS`** *(p50 `8.695 ms`)* | **100% untouched VSync** |
+| **Windows OpenGL x64** (Mach9 + Mesa Zink WGL + KosmicKrisp) | `120.36 FPS` *(1% low `77.44`, swap `8.293 ms`)* | **`3,217.09 FPS`** *(1% low `1,268.77`, swap `0.303 ms`)* | **26.7x FPS**, **16.4x 1% low**, `glReadPixels=PASS` |
+| **Windows OpenGL x64** Heavy GPU (`fill=64`) / Resize Stress | `120.18 FPS` *(1% low `75.99`)* | **`1,183.19 FPS`** (`fill=64`) / **`1,774.20 FPS`** (`resize`) | **9.8x FPS**, 0 crashes |
+| **Windows OpenGL 32-bit x86 WoW64** (Mach9 + Zink WGL + KosmicKrisp) | `120.31 FPS` *(1% low `76.58`, swap `8.288 ms`)* | **`3,254.67 FPS`** *(1% low `1,141.63`, swap `0.294 ms`)* | **27.1x FPS**, **14.9x 1% low**, `glReadPixels=PASS` |
+| **Windows OpenGL** VSync ON (`wglSwapIntervalEXT(1)`, x64 / x86) | - | **`118.59 FPS`** (x64) / **`119.86 FPS`** (x86) | True `FIFO` VSync via Zink WGL swap-interval patch |
+
+</details>
+
+---
+
+### 4. Stall Elimination, VSync ON JIT Pacing & Heavy GPU 1% Lows
 
 ![Stall Collapse, VSync ON JIT Pacing and Heavy GPU 1% Lows](docs/assets/chart-latency-vsync.svg)
 
@@ -180,6 +207,7 @@ Every chart and table below comes directly from live **Apple M4 Mac mini** hardw
 flowchart LR
     subgraph Native["Native macOS Games & Engines"]
         VK["Vulkan 1.4 Apps & Engines"]
+        GLES["OpenGL ES 2.0 / 3.0 & EGL"]
         SDL["SDL3 Raw Mouse & QoS"]
     end
 
@@ -191,11 +219,13 @@ flowchart LR
 
     subgraph ARM64Wine["Mach9 v0.8.0+ & CrossOver Preview (arm64 Wine)"]
         DX9A["DirectX 8 / 9 / 9Ex (32-bit i686 & 64-bit ARM64X)"]
+        WGL["Windows OpenGL (32-bit WoW64 & 64-bit x64)"]
     end
 
     subgraph Presenters["HedgehogWSI Opt-In Presentation and Pacing Layer"]
         KK["Mesa KosmicKrisp - Async Latest-Frame (Metal 4)"]
         MVK["Patched MoltenVK 1.4.3 - Async Latest-Frame (Metal 3)"]
+        ANGLE["Patched Google ANGLE Metal - Async Latest-Frame (GLES 3.0)"]
         DXMT["Patched DXMT v0.72 / HEAD - Async Latest-Frame (DX10-12)"]
         MTL["Patched mtld3d v0.19.1 - Zero-Copy Single-Queue Late-Latch"]
         JIT["libhedgehog C11 SDK - VSync FIFO JIT Pacer and Layer"]
@@ -209,15 +239,18 @@ flowchart LR
     VK --> KK
     VK --> MVK
     VK --> JIT
+    GLES --> ANGLE
     SDL --> DISP
     WVK --> MVK
     DX9R -- "WineD3D Vulkan" --> MVK
     DX11 -- "DXMT Async" --> DXMT
     DX11 -- "DXVK-macOS" --> MVK
     DX9A --> MTL
+    WGL -- "Mesa Zink WGL" --> KK
 
     KK --> CA
     MVK --> CA
+    ANGLE --> CA
     DXMT --> CA
     MTL --> CA
     JIT --> CA
@@ -275,7 +308,17 @@ MESA_VK_WSI_METAL_DECOUPLED=true \
   ./your_vulkan_app
 ```
 
-### 4. Standalone `libhedgehog` C11 SDK, Vulkan Latency Layer & Benchmark Suite
+### 4. OpenGL & OpenGL ES 3.0: Google ANGLE Metal & Mesa Zink WGL
+```bash
+# Native macOS OpenGL ES 2.0 / 3.0 & EGL via Google ANGLE Metal (zero depot_tools):
+./upstream/angle/build_angle_macos.sh --arch arm64
+ANGLE_METAL_ASYNC_PRESENT=1 ./out/angle-build/macos_gles_bench --egl-dir out/angle-build
+
+# Windows OpenGL (x64 & 32-bit WoW64) via Mesa Zink WGL + HedgehogWSI KosmicKrisp (Mach9):
+./upstream/zink/build_zink_wgl_macos.sh --arch both
+```
+
+### 5. Standalone `libhedgehog` C11 SDK, Vulkan Latency Layer & Benchmark Suite
 ```bash
 cmake --preset release
 cmake --build --preset release
@@ -301,6 +344,8 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 | `upstream/dxmt/` | Audited `git format-patch` series for DXMT v0.72 (`3d8d2aa`, CrossOver 26.3 ABI) and HEAD (`f9bff57`, D3D11 + D3D12), plus a reproducible x64/x32 PE build script. |
 | `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and `arm64`/`x86_64`/`universal` build script. |
 | `upstream/kosmickrisp/` | Audited 3-commit bisectable `git format-patch` series against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=true` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
+| `upstream/angle/` | Opt-in asynchronous latest-completed-frame Metal presenter `git format-patch` for Google ANGLE `dd43f14fc4a2` (`ANGLE_METAL_ASYNC_PRESENT=1`) and standalone zero-`depot_tools` macOS builder. |
+| `upstream/zink/` | Mesa Zink WGL swap-interval `git format-patch` against Mesa `cad5ef5553` and reproducible macOS `llvm-mingw` cross-builder for `x64` & `x32` `opengl32.dll` + `libgallium_wgl.dll`. |
 | `upstream/sdl3/` | DCO-signed `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
 | `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone Windows x64/x86 D3D9/D3D11/Vulkan benchmarks. |
 | `docs/`, `benchmarks/` | Architecture guide, benchmark methodology, upstream roadmap, standardized icon, summary infographic, vector charts, and full Apple M4 hardware reports. |
@@ -314,6 +359,8 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 - [`upstream/dxmt/README.md`](upstream/dxmt/README.md): DXMT v0.72 and HEAD asynchronous latest-completed-frame presenter patches, reproducible build, and D3D10/11 verification
 - [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md): MoltenVK decoupled Metal presenter, universal build, and upstream PR details
 - [`upstream/kosmickrisp/README.md`](upstream/kosmickrisp/README.md) & [`RFC_DECOUPLED_METAL_WSI.md`](upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md): Mesa KosmicKrisp Metal 4 WSI patch series and architecture RFC
+- [`upstream/angle/README.md`](upstream/angle/README.md): Google ANGLE Metal asynchronous latest-frame presenter (`OpenGL ES 3.0`), zero-`depot_tools` macOS build, and M4 benchmarks
+- [`upstream/zink/README.md`](upstream/zink/README.md): Mesa Zink WGL swap-interval patch, `x64`/`x32` cross-build, and Mach9 + KosmicKrisp M4 benchmarks
 - [`upstream/sdl3/README.md`](upstream/sdl3/README.md): SDL3 macOS mouse coalescing, `CGEvent` raw deltas, and interactive QoS patches
 - [`benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md`](benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md), [`benchmarks/third_party_games_m4_2026-12-12.md`](benchmarks/third_party_games_m4_2026-12-12.md), & [`benchmarks/apple_m4_2026-12-12.md`](benchmarks/apple_m4_2026-12-12.md): Full raw Apple M4 reports
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/BENCHMARK_METHODOLOGY.md`](docs/BENCHMARK_METHODOLOGY.md), & [`docs/UPSTREAM_ROADMAP.md`](docs/UPSTREAM_ROADMAP.md)
@@ -327,4 +374,4 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 - **Organization / Web:** **[CYBERFRACTURE.COM](https://cyberfracture.com)**
 - **License:** **[MIT License](LICENSE)** (Copyright (c) 2026 Aleksandr Oreshkin / CYBERFRACTURE.COM)
 
-External upstream projects referenced under `upstream/` (`athei/mtld3d` by Alexander Theissen under the zlib License, MoltenVK, DXMT, Mesa / KosmicKrisp, SDL3) and third-party benchmark suites remain the property of their respective authors under their own licenses.
+External upstream projects referenced under `upstream/` (`athei/mtld3d` by Alexander Theissen under the zlib License, MoltenVK, DXMT, Mesa / KosmicKrisp / Zink, Google ANGLE, SDL3) and third-party benchmark suites remain the property of their respective authors under their own licenses.

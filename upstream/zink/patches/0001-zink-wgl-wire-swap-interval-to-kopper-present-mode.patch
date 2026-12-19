@@ -1,0 +1,109 @@
+From 08363f32a7a9ad5cf51fa9117714cd54678e8e06 Mon Sep 17 00:00:00 2001
+From: HedgehogWSI <noreply@hedgehogwsi.local>
+Date: Sat, 19 Dec 2026 00:19:52 -0800
+Subject: [PATCH] zink,wgl: wire swap interval to kopper present mode
+
+Wire WGL swap interval through kopper_loader_info::initial_swap_interval and
+zink_kopper_set_swap_interval() instead of hardcoding IMMEDIATE on Windows and
+sleeping on the CPU in wait_swap_interval().
+
+This restores real VK_PRESENT_MODE_FIFO_KHR VSync for wglSwapIntervalEXT(>=1)
+while keeping wglSwapIntervalEXT(0) on VK_PRESENT_MODE_IMMEDIATE_KHR so
+decoupled Vulkan WSI presenters (such as HedgehogWSI MoltenVK and KosmicKrisp)
+can run uncapped OpenGL 4.6 workloads on macOS.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/zink/zink_kopper.c      |  9 +++------
+ src/gallium/frontends/wgl/stw_framebuffer.c | 14 ++++++++++++++
+ src/gallium/frontends/wgl/stw_st.c          |  3 +++
+ 3 files changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+index 6920ed7..6540f05 100644
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -33,10 +33,6 @@
+ static void
+ zink_kopper_set_present_mode_for_interval(struct kopper_displaytarget *cdt, int interval)
+ {
+-#if DETECT_OS_WINDOWS
+-    // not hooked up yet so let's not sabotage benchmarks
+-    cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+-#else
+    assert(interval >= 0); /* TODO: VK_PRESENT_MODE_FIFO_RELAXED_KHR */
+    if (interval == 0) {
+       /* Many wayland EGL applications will set SwapInterval 0, and then
+@@ -51,13 +47,14 @@ zink_kopper_set_present_mode_for_interval(struct kopper_displaytarget *cdt, int
+       if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_IMMEDIATE_KHR) &&
+           cdt->type != KOPPER_WAYLAND)
+          cdt->present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+-      else
++      else if (cdt->present_modes & BITFIELD_BIT(VK_PRESENT_MODE_MAILBOX_KHR))
+          cdt->present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
++      else
++         cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    } else if (interval > 0) {
+       cdt->present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    }
+    assert(cdt->present_modes & BITFIELD_BIT(cdt->present_mode));
+-#endif
+ }
+ 
+ static void
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index e433fe1..a9b61fa 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -48,6 +48,10 @@
+ #include "stw_st.h"
+ #include "stw_apitrace.h"
+ 
++#ifdef GALLIUM_ZINK
++#include "gallium/drivers/zink/zink_kopper.h"
++#endif
++
+ 
+ /**
+  * Search the framebuffer with the matching HWND while holding the
+@@ -760,6 +764,16 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+    }
+ 
+    int interval = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;
++#ifdef GALLIUM_ZINK
++   if (stw_dev->zink) {
++      if (ctx) {
++         struct pipe_resource *res =
++            stw_get_framebuffer_resource(fb->drawable, ST_ATTACHMENT_BACK_LEFT);
++         if (res && (res->bind & PIPE_BIND_DISPLAY_TARGET) && zink_kopper_check(res))
++            zink_kopper_set_swap_interval(ctx->st->pipe, res, MAX2(interval, 0));
++      }
++   } else
++#endif
+    if (interval != 0 && !fb->winsys_framebuffer) {
+       wait_swap_interval(fb, interval);
+    }
+diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
+index 1816b2c..473c335 100644
+--- a/src/gallium/frontends/wgl/stw_st.c
++++ b/src/gallium/frontends/wgl/stw_st.c
+@@ -143,6 +143,7 @@ static_assert(sizeof(struct kopper_vk_surface_create_storage) >= sizeof(VkWin32S
+ static void
+ stw_st_fill_private_loader_data(struct stw_st_framebuffer *stwfb, struct kopper_loader_info *out)
+ {
++   memset(out, 0, sizeof(*out));
+    VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&out->bos;
+    win32->sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    win32->pNext = NULL;
+@@ -150,6 +151,8 @@ stw_st_fill_private_loader_data(struct stw_st_framebuffer *stwfb, struct kopper_
+    win32->hinstance = GetModuleHandle(NULL);
+    win32->hwnd = stwfb->fb->hWnd;
+    out->has_alpha = true;
++   int interval = stwfb->fb->swap_interval == -1 ? stw_dev->swap_interval : stwfb->fb->swap_interval;
++   out->initial_swap_interval = MAX2(interval, 0);
+ }
+ #endif
+ /**
+-- 
+2.56.1
+

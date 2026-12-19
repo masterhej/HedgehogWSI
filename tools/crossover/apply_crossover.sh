@@ -876,7 +876,10 @@ install_tracked_file() {
     local dst="$2"
     local manifest="$3"
 
-    cp -f "$src" "$dst"
+    # Unlink before copy so macOS/Rosetta allocates a fresh vnode and does not
+    # trip over stale AOT code-signature cache entries on overwritten Mach-Os.
+    rm -f "$dst"
+    cp "$src" "$dst"
     local sha
     sha="$(file_sha256 "$dst")"
     manifest_record_file "$manifest" "$dst" "$sha"
