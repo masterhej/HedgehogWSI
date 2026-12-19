@@ -249,7 +249,8 @@ static void destroy_ctx(VkCtx &c) {
 static VkResult create_sc(VkCtx &c, VkPresentModeKHR mode, VkFormat fmt,
                           VkSwapchainCreateFlagsKHR flags, VkImageUsageFlags usage,
                           VkSwapchainKHR old_sc, VkSwapchainKHR *out_sc,
-                          std::vector<VkImage> *out_imgs) {
+                          std::vector<VkImage> *out_imgs,
+                          VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
     VkSurfaceCapabilitiesKHR caps{};
     VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c.phys, c.surf, &caps);
     if (r != VK_SUCCESS) return r;
@@ -276,7 +277,7 @@ static VkResult create_sc(VkCtx &c, VkPresentModeKHR mode, VkFormat fmt,
     sci.surface = c.surf;
     sci.minImageCount = cnt;
     sci.imageFormat = fmt;
-    sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    sci.imageColorSpace = color_space;
     sci.imageExtent = ext;
     sci.imageArrayLayers = 1;
     sci.imageUsage = usage;
@@ -598,6 +599,56 @@ static bool test_timeouts_srgb_and_wait(VkCtx &c) {
     return true;
 }
 
+static bool find_ten_bit_format(VkCtx &c, VkColorSpaceKHR *out_cs) {
+    uint32_t fcnt = 0;
+    VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(c.phys, c.surf, &fcnt, nullptr);
+    if (r != VK_SUCCESS || fcnt == 0) return false;
+    std::vector<VkSurfaceFormatKHR> fmts(fcnt);
+    r = vkGetPhysicalDeviceSurfaceFormatsKHR(c.phys, c.surf, &fcnt, fmts.data());
+    if (r != VK_SUCCESS) return false;
+
+    bool found = false;
+    for (const auto &sf : fmts) {
+        if (sf.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32) continue;
+        if (!found) {
+            *out_cs = sf.colorSpace;
+            found = true;
+        }
+        if (sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            *out_cs = sf.colorSpace;
+            return true;
+        }
+    }
+    return found;
+}
+
+static bool test_ten_bit_format(VkCtx &c) {
+    VkColorSpaceKHR cs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    if (!find_ten_bit_format(c, &cs)) {
+        std::printf("[SKIP] ten_bit_format: surface does not advertise "
+                    "VK_FORMAT_A2B10G10R10_UNORM_PACK32\n");
+        return true;
+    }
+
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    std::vector<VkImage> imgs;
+    VkResult r = create_sc(c, VK_PRESENT_MODE_IMMEDIATE_KHR,
+                           VK_FORMAT_A2B10G10R10_UNORM_PACK32, 0,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           VK_NULL_HANDLE, &sc, &imgs, cs);
+    CHECK(r == VK_SUCCESS, "ten_bit_format create_sc failed");
+
+    uint64_t pid = 0;
+    bool ok = pump_frames(c, sc, imgs, 40, false, false, pid);
+    vkDestroySwapchainKHR(c.dev, sc, nullptr);
+    CHECK(ok, "ten_bit_format pump failed");
+    std::printf("[PASS] ten_bit_format: A2B10G10R10_UNORM_PACK32 40 IMMEDIATE frames "
+                "(images=%zu, cs=%d)\n",
+                imgs.size(), (int)cs);
+    return true;
+}
+
 static bool test_repeated_teardown() {
     for (int iter = 0; iter < 6; ++iter) {
         VkCtx c;
@@ -631,7 +682,8 @@ int main() {
               test_caps_and_modes(c) &&
               test_rapid_resize_storm(c) &&
               test_mode_switch_and_failed_create(c) &&
-              test_timeouts_srgb_and_wait(c);
+              test_timeouts_srgb_and_wait(c) &&
+              test_ten_bit_format(c);
     destroy_ctx(c);
     if (ok) ok = test_repeated_teardown();
     SDL_Quit();

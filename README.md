@@ -121,10 +121,10 @@ Full raw methodology, sweep tables, and BuildLab run IDs live in:
 | `include/hedgehogwsi/`, `src/` | **`libhedgehog`** standalone C11 SDK (`hwsi_pacer.h`, `hwsi_presenter.h`, `hwsi_input.h`) with native Metal 3 async presenter and macOS raw-input/QoS helpers. |
 | `src/layer/` | **`VK_LAYER_HEDGEHOG_macos_latency`** explicit Vulkan layer for non-invasive per-stage stall attribution (`acquire` / `submit` / `present`), closed-loop pacing, and optional `VK_AMD_anti_lag` pre-input sleep. |
 | `bench/` | **`hedgehogwsi-bench`** standalone Vulkan + SDL3 WSI benchmark and confounder sweep with JSON telemetry. |
-| `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and arm64 build script. |
+| `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and `arm64`/`x86_64`/`universal` build script. |
 | `upstream/kosmickrisp/` | Audited 3-commit bisectable `git format-patch` series against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=true` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
 | `upstream/sdl3/` | Local DCO-signed `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
-| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), and reproducible M4 benchmark runners. |
+| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone Windows x64 D3D11/Vulkan A/B benchmarks (`win_d3d11_bench.cpp`, `win_vk_bench.cpp`). |
 | `docs/`, `benchmarks/` | Architecture guide, benchmark methodology, upstream roadmap, infographic asset, and M4 hardware reports. |
 
 ---
@@ -152,15 +152,22 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
   ./your_vulkan_app
 ```
 
-### 4. Build & Use Drop-In Patched `libMoltenVK.dylib` (Apple Silicon macOS)
+### 4. Build & Use Drop-In Patched `libMoltenVK.dylib` (Apple Silicon macOS & CrossOver 26+)
 ```bash
-./upstream/moltenvk/build_moltenvk_macos.sh
+# Native arm64 or universal (arm64 + x86_64 for Rosetta 2 / CrossOver 26+)
+./upstream/moltenvk/build_moltenvk_macos.sh --arch universal --deployment-target 13.0
 
 VK_DRIVER_FILES="$PWD/out/moltenvk-build/HedgehogMoltenVK_icd.json" \
 MVK_CONFIG_DECOUPLED_PRESENTATION=1 \
   ./your_vulkan_app
 ```
-Omit `MVK_CONFIG_DECOUPLED_PRESENTATION` or set it to `0` for 100% stock MoltenVK behavior. See [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md).
+For **CodeWeavers CrossOver 26+** bottles (zero edits to `/Applications/CrossOver.app`):
+```bash
+./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" --dylib out/moltenvk-build/libMoltenVK.dylib
+# Revert cleanly at any time:
+./tools/crossover/apply_crossover.sh --revert --bottle "MyBottle"
+```
+Verified on Apple M4 + CrossOver 26.3.0 (Rosetta 2): Native Windows Vulkan jumps from `119.5 FPS` to **`5,913.7 FPS`** (`SingleQueue`) / **`7,883.0 FPS`** (`MTLEvent`), and D3D11 via `DXVK-macOS` jumps from `119.0 FPS` to **`3,380.4 FPS`** while `FIFO` remains untouched (`119.3-119.8 FPS`). Omit `MVK_CONFIG_DECOUPLED_PRESENTATION` or set it to `0` for 100% stock MoltenVK behavior. See [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md) and [`tools/crossover/README.md`](tools/crossover/README.md).
 
 ### 5. Build & Use Drop-In Patched `libvulkan_kosmickrisp.dylib` (Apple Silicon macOS 26+ / Metal 4 SDK)
 ```bash
@@ -176,6 +183,7 @@ Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `false` for 100% stock Mesa Kosm
 
 ## Further Technical Documentation
 
+- [`tools/crossover/README.md`](tools/crossover/README.md): Non-destructive CrossOver 26+ bottle integration, DXVK-macOS setup, and verified M4 CrossOver A/B benchmarks
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): Internal design of the decoupled presenter, JIT pacer, raw input, and Vulkan layer
 - [`docs/BENCHMARK_METHODOLOGY.md`](docs/BENCHMARK_METHODOLOGY.md): Phase 0 confounder controls and measurement protocol
 - [`docs/UPSTREAM_ROADMAP.md`](docs/UPSTREAM_ROADMAP.md): MoltenVK, Mesa KosmicKrisp, and SDL3 upstreaming plan

@@ -1,8 +1,8 @@
-From 8594fd6e6aaf0f45db3596f7c6454c33360451df Mon Sep 17 00:00:00 2001
+From 64240c02ba3c975863c97e5ee926146eadaa0b6b Mon Sep 17 00:00:00 2001
 From: Aleksandr Oreshkin <alex@oreshkin.org>
 Date: Sun, 13 Dec 2026 02:23:32 -0800
-Subject: [PATCH 2/2] Add opt-in decoupled async presentation for macOS
- IMMEDIATE swapchains
+Subject: [PATCH] Add opt-in decoupled async presentation for macOS IMMEDIATE
+ swapchains
 
 Add opt-in MVK_CONFIG_DECOUPLED_PRESENTATION (default 0) to decouple on-screen
 native macOS VK_PRESENT_MODE_IMMEDIATE_KHR rendering from CAMetalLayer.nextDrawable
@@ -10,8 +10,13 @@ stalls using private swapchain textures and an asynchronous latest-completed-fra
 presenter.
 
 Key design points:
-- Strictly opt-in (default 0); FIFO, headless, mixed-mode, non-macOS, and
-  single-queue semaphore swapchains remain on the untouched direct path.
+- Strictly opt-in (default 0); FIFO, headless, mixed-mode, and non-macOS
+  swapchains remain on the untouched direct path. Supports single-queue
+  semaphore style (including Rosetta 2 / x86_64 on Apple Silicon) because
+  render-to-copy and copy-to-acquire handoffs synchronize on completion handlers.
+- Shared supportsDecoupledPresentation()/canUseDecoupledPresentation() helpers
+  keep surface capability advertisement and swapchain creation eligibility aligned,
+  with one structured MVKLogInfo diagnostic line when enabled.
 - Device-cached shared presentation MTLCommandQueue, MTLLibrary, and per-format
   MTLRenderPipelineState with teardown marker drain in ~MVKDevice().
 - Ordered submission completion queue separating image slot recycling from
@@ -26,26 +31,26 @@ Key design points:
 
 Signed-off-by: Aleksandr Oreshkin <alex@oreshkin.org>
 ---
- Docs/MoltenVK_Configuration_Parameters.md     |  12 +
+ Docs/MoltenVK_Configuration_Parameters.md     |  11 +
  MoltenVK/MoltenVK/API/mvk_private_api.h       |   3 +-
- MoltenVK/MoltenVK/GPUObjects/MVKDevice.h      |  17 +-
- MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm     |  87 ++-
+ MoltenVK/MoltenVK/GPUObjects/MVKDevice.h      |  23 +-
+ MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm     | 103 ++-
  MoltenVK/MoltenVK/GPUObjects/MVKImage.h       |   3 +-
  MoltenVK/MoltenVK/GPUObjects/MVKImage.mm      |  35 +-
  MoltenVK/MoltenVK/GPUObjects/MVKSurface.h     |   5 +-
  MoltenVK/MoltenVK/GPUObjects/MVKSurface.mm    |   4 +-
  MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.h   |  10 +
- MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm  | 682 ++++++++++++++++--
+ MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm  | 723 ++++++++++++++++--
  .../MoltenVK/Utility/MVKConfigMembers.def     |   3 +-
  MoltenVK/MoltenVK/Utility/MVKEnvironment.cpp  |   6 +
  MoltenVK/MoltenVK/Utility/MVKEnvironment.h    |   5 +
- 13 files changed, 781 insertions(+), 91 deletions(-)
+ 13 files changed, 843 insertions(+), 91 deletions(-)
 
 diff --git a/Docs/MoltenVK_Configuration_Parameters.md b/Docs/MoltenVK_Configuration_Parameters.md
-index fdb7b9f..38a85e6 100644
+index fdb7b9f..052c038 100644
 --- a/Docs/MoltenVK_Configuration_Parameters.md
 +++ b/Docs/MoltenVK_Configuration_Parameters.md
-@@ -166,6 +166,18 @@ _(The default value is `1` if **MoltenVK** was built in Debug mode)._
+@@ -166,6 +166,17 @@ _(The default value is `1` if **MoltenVK** was built in Debug mode)._
  If enabled, debugging capabilities will be enabled, including logging shader code during runtime shader conversion.
  
  
@@ -57,8 +62,7 @@ index fdb7b9f..38a85e6 100644
 +
 +On native macOS, present on-screen `VK_PRESENT_MODE_IMMEDIATE_KHR` swapchains
 +asynchronously so rendering can continue while waiting for a drawable. This uses
-+three additional private textures at the swapchain resolution. The single-queue
-+semaphore style disables this option.
++three additional private textures at the swapchain resolution.
 +
 +
  ---------------------------------------
@@ -86,7 +90,7 @@ index fdfa71a..51cefa4 100644
  
  // Legacy support for renamed struct elements.
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
-index 534a414..e2f75c4 100644
+index 534a414..a53b904 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
 @@ -30,6 +30,7 @@
@@ -105,7 +109,20 @@ index 534a414..e2f75c4 100644
  class MVKDeviceMemory;
  class MVKFence;
  class MVKSemaphore;
-@@ -432,6 +434,9 @@ public:
+@@ -333,6 +335,12 @@ public:
+ 	 */
+ 	VkResult getPresentRectangles(MVKSurface* surface, uint32_t* pRectCount, VkRect2D* pRects);
+ 
++	/** Returns whether decoupled presentation is supported on this platform. */
++	bool supportsDecoupledPresentation() const;
++
++	/** Returns whether decoupled presentation is enabled and eligible for the specified surface. */
++	bool canUseDecoupledPresentation(MVKSurface* surface);
++
+ 
+ #pragma mark Queues
+ 
+@@ -432,6 +440,9 @@ public:
  	/** Returns the underlying Metal device. */
  	id<MTLDevice> getMTLDevice() const { return _mtlDevice; }
  
@@ -115,7 +132,7 @@ index 534a414..e2f75c4 100644
  	/** Returns the MTLStorageMode that matches the Vulkan memory property flags. */
  	MTLStorageMode getMTLStorageModeFromVkMemoryPropertyFlags(VkMemoryPropertyFlags vkFlags);
  
-@@ -993,7 +998,7 @@ public:
+@@ -993,7 +1004,7 @@ public:
  #else
  	void removeResidency(id<MTLAllocation> allocation) {
  		@synchronized(_residencySet) {
@@ -124,7 +141,7 @@ index 534a414..e2f75c4 100644
  			[_residencySet commit];
  		}
  	}
-@@ -1052,6 +1057,11 @@ public:
+@@ -1052,6 +1063,11 @@ public:
  
  protected:
  	friend class MVKDeviceTrackingMixin;
@@ -136,7 +153,7 @@ index 534a414..e2f75c4 100644
  
  	void propagateDebugName() override  {}
  	MVKBuffer* addBuffer(MVKBuffer* mvkBuff);
-@@ -1104,6 +1114,11 @@ protected:
+@@ -1104,6 +1120,11 @@ protected:
  	MVKSmallVector<std::pair<MVKTimelineSemaphore*, uint64_t>> _awaitingTimelineSem4s;
  	MVKSmallVector<MVKVisibilityBuffer> _visibilityBuffers;
  	MVKLiveResourceSet _liveResources;
@@ -149,26 +166,55 @@ index 534a414..e2f75c4 100644
  	std::mutex _sem4Lock;
      std::mutex _perfLock;
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
-index 359f8a2..22a63a7 100644
+index 359f8a2..7e0fb8b 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
-@@ -2045,12 +2045,13 @@ VkResult MVKPhysicalDevice::getSurfaceCapabilities(	const VkPhysicalDeviceSurfac
+@@ -1917,6 +1917,20 @@ VkResult MVKPhysicalDevice::getToolProperties(uint32_t* pToolCount, VkPhysicalDe
+ 
+ #pragma mark Surfaces
+ 
++bool MVKPhysicalDevice::supportsDecoupledPresentation() const {
++#if MVK_MACOS && !MVK_MACCAT
++	return _metalFeatures.presentModeImmediate;
++#else
++	return false;
++#endif
++}
++
++bool MVKPhysicalDevice::canUseDecoupledPresentation(MVKSurface* surface) {
++	return getMVKConfig().decoupledPresentation &&
++		   supportsDecoupledPresentation() &&
++		   surface && !surface->isHeadless();
++}
++
+ VkResult MVKPhysicalDevice::getSurfaceSupport(uint32_t queueFamilyIndex,
+ 											  MVKSurface* surface,
+ 											  VkBool32* pSupported) {
+@@ -2039,18 +2053,21 @@ VkResult MVKPhysicalDevice::getSurfaceCapabilities(	const VkPhysicalDeviceSurfac
+ 	MVKSmallVector<VkPresentModeKHR> compatiblePresentModes;
+ 	if (presentMode != VK_PRESENT_MODE_MAX_ENUM_KHR) { compatiblePresentModes.push_back(presentMode); }
+ 
++	bool decoupleEligible = canUseDecoupledPresentation(surface);
++
+ 	// Customize results based on the provided present mode.
+ 	switch (presentMode) {
+ 		case VK_PRESENT_MODE_FIFO_KHR:
  			// This could be dodgy, because Metal may not match the Vulkan spec's tight
  			// requirements for transitioning from FIFO to IMMEDIATE, because the change to
  			// IMMEDIATE may occur while some FIFO items are still on the GPU queue.
 -			if (_metalFeatures.presentModeImmediate) {
-+			if (_metalFeatures.presentModeImmediate && !getMVKConfig().decoupledPresentation) {
++			if (_metalFeatures.presentModeImmediate && !decoupleEligible) {
  				compatiblePresentModes.push_back(VK_PRESENT_MODE_IMMEDIATE_KHR);
  			}
  			break;
  		case VK_PRESENT_MODE_IMMEDIATE_KHR:
 -			compatiblePresentModes.push_back(VK_PRESENT_MODE_FIFO_KHR);
 +			// Switching between direct and decoupled presentation requires new images.
-+			if (!getMVKConfig().decoupledPresentation) { compatiblePresentModes.push_back(VK_PRESENT_MODE_FIFO_KHR); }
++			if (!decoupleEligible) { compatiblePresentModes.push_back(VK_PRESENT_MODE_FIFO_KHR); }
  			surfCaps.minImageCount = surfCaps.maxImageCount;	// Recommend always using max count to avoid visual tearing.
  			break;
  		case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR:
-@@ -3896,7 +3897,7 @@ VkResult MVKDevice::waitIdle() {
+@@ -3896,7 +3913,7 @@ VkResult MVKDevice::waitIdle() {
  }
  
  VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
@@ -177,7 +223,7 @@ index 359f8a2..22a63a7 100644
  
  	setConfigurationResult(VK_ERROR_DEVICE_LOST);
  	if (alsoMarkPhysicalDevice) { _physicalDevice->setConfigurationResult(VK_ERROR_DEVICE_LOST); }
-@@ -3911,7 +3912,9 @@ VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
+@@ -3911,7 +3928,9 @@ VkResult MVKDevice::markLost(bool alsoMarkPhysicalDevice) {
  	}
  	_awaitingSemaphores.clear();
  	_awaitingTimelineSem4s.clear();
@@ -187,7 +233,7 @@ index 359f8a2..22a63a7 100644
  	return getConfigurationResult();
  }
  
-@@ -4241,6 +4244,71 @@ void MVKDevice::destroyImageView(MVKImageView* mvkImgView,
+@@ -4241,6 +4260,71 @@ void MVKDevice::destroyImageView(MVKImageView* mvkImgView,
  	if (mvkImgView) { mvkImgView->destroy(); }
  }
  
@@ -259,7 +305,7 @@ index 359f8a2..22a63a7 100644
  MVKSwapchain* MVKDevice::createSwapchain(const VkSwapchainCreateInfoKHR* pCreateInfo,
  										 const VkAllocationCallbacks* pAllocator) {
  	return new MVKSwapchain(this, pCreateInfo);
-@@ -5576,6 +5644,19 @@ void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
+@@ -5576,6 +5660,19 @@ void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
  }
  
  MVKDevice::~MVKDevice() {
@@ -472,7 +518,7 @@ index 1665b51..f76a7c2 100644
  	void propagateDebugName() override;
  	void initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
-index 332ee1e..3308dcb 100644
+index 332ee1e..8e8e96d 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
 @@ -27,6 +27,14 @@
@@ -1009,7 +1055,33 @@ index 332ee1e..3308dcb 100644
      }
  	[colorVolData release];
  	[lightLevelData release];
-@@ -395,14 +866,17 @@ MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pC
+@@ -390,19 +861,43 @@ void MVKSwapchain::setHDRMetadataEXT(const VkHdrMetadataEXT& metadata) {
+ 
+ #pragma mark Construction
+ 
++static const char* getPresentModeName(VkPresentModeKHR mode) {
++	switch (mode) {
++		case VK_PRESENT_MODE_IMMEDIATE_KHR:                 return "IMMEDIATE";
++		case VK_PRESENT_MODE_MAILBOX_KHR:                   return "MAILBOX";
++		case VK_PRESENT_MODE_FIFO_KHR:                      return "FIFO";
++		case VK_PRESENT_MODE_FIFO_RELAXED_KHR:              return "FIFO_RELAXED";
++		case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR:     return "SHARED_DEMAND_REFRESH";
++		case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: return "SHARED_CONTINUOUS_REFRESH";
++		default:                                            return "UNKNOWN";
++	}
++}
++
++static const char* getSemaphoreStyleName(MVKSemaphoreStyle style) {
++	switch (style) {
++		case MVKSemaphoreStyleUseMTLEvent:  return "MTLEvent";
++		case MVKSemaphoreStyleUseEmulation: return "Emulation";
++		case MVKSemaphoreStyleSingleQueue:  return "SingleQueue";
++	}
++	return "Unknown";
++}
++
+ MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pCreateInfo)
+ 	: MVKVulkanAPIDeviceObject(device),
  	_surface((MVKSurface*)pCreateInfo->surface),
  	_imageExtent(pCreateInfo->imageExtent) {
  
@@ -1032,26 +1104,46 @@ index 332ee1e..3308dcb 100644
  
  	memset(_presentTimingHistory, 0, sizeof(_presentTimingHistory));
  
-@@ -438,8 +912,34 @@ MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pC
+@@ -438,8 +933,54 @@ MVKSwapchain::MVKSwapchain(MVKDevice* device, const VkSwapchainCreateInfoKHR* pC
  	uint32_t imgCnt = mvkClamp(pCreateInfo->minImageCount,
  							   mtlFeats.minSwapchainImageCount,
  							   mtlFeats.maxSwapchainImageCount);
 +	// Preserve direct presentation for any swapchain that can switch to FIFO.
 +	bool decouple = false;
-+#if MVK_MACOS && !MVK_MACCAT
-+	// The configured style can also fall back to a single queue on this device.
-+	decouple = getMVKConfig().decoupledPresentation && !isHeadless() &&
-+			   pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
-+			   getMVKConfig().semaphoreSupportStyle != MVK_CONFIG_VK_SEMAPHORE_SUPPORT_STYLE_SINGLE_QUEUE &&
-+			   getPhysicalDevice()->getVkSemaphoreStyle() != MVKSemaphoreStyleSingleQueue;
-+	for (auto mode : _compatiblePresentModes) {
-+		if (mode != pCreateInfo->presentMode) { decouple = false; }
++	const char* decoupleReason = nullptr;
++	if (getMVKConfig().decoupledPresentation) {
++		auto* physDev = getPhysicalDevice();
++		bool hasMixedCompatibleModes = false;
++		for (auto mode : _compatiblePresentModes) {
++			if (mode != pCreateInfo->presentMode) {
++				hasMixedCompatibleModes = true;
++				break;
++			}
++		}
++		if (!physDev->canUseDecoupledPresentation(_surface)) {
++			decoupleReason = physDev->supportsDecoupledPresentation() ? "headless" : "unsupported_platform";
++		} else if (pCreateInfo->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR) {
++			decoupleReason = "present_mode";
++		} else if (hasMixedCompatibleModes) {
++			decoupleReason = "mixed_compatible_modes";
++		} else {
++			decouple = true;
++			decoupleReason = "active";
++		}
 +	}
-+#endif
 +	if (decouple) {
 +		_presenter.reset(new MVKSwapchainPresenter(this), MVKSwapchainPresenter::dispose);
 +		// Reserve room for one copy, one ready image and one producer.
 +		imgCnt = mtlFeats.maxSwapchainImageCount;
++	}
++	if (decoupleReason) {
++		MVKLogInfo("Swapchain presentation: decoupled=%s, reason=%s, presentMode=%s, compatibleModesCount=%u, semaphoreStyle=%s, imageCount=%u.",
++				   decouple ? "enabled" : "disabled",
++				   decoupleReason,
++				   getPresentModeName(pCreateInfo->presentMode),
++				   (uint32_t)_compatiblePresentModes.size(),
++				   getSemaphoreStyleName(getPhysicalDevice()->getVkSemaphoreStyle()),
++				   imgCnt);
 +	}
 +	_presentationQueue = [getPresentationQueue(getCAMetalLayer(), decouple) retain];
 +	if (decouple && !_presentationQueue) {
@@ -1068,7 +1160,7 @@ index 332ee1e..3308dcb 100644
  }
  
  // kCAGravityResize is the Metal default
-@@ -487,98 +987,119 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
+@@ -487,98 +1028,119 @@ void MVKSwapchain::initCAMetalLayer(const VkSwapchainCreateInfoKHR* pCreateInfo,
  	auto* mtlLayer = getCAMetalLayer();
  	if ( !mtlLayer || getIsSurfaceLost() ) { return; }
  
@@ -1245,7 +1337,7 @@ index 332ee1e..3308dcb 100644
  void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo, uint32_t imgCnt) {
  
      if ( _device->getConfigurationResult() != VK_SUCCESS ) { return; }
-@@ -621,14 +1142,18 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
+@@ -621,14 +1183,18 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
  		mvkEnableFlags(imgInfo.flags, VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT);
  	}
  
@@ -1267,7 +1359,7 @@ index 332ee1e..3308dcb 100644
  	auto* mtlLayer = getCAMetalLayer();
  	if (mtlLayer) {
  		NSString* screenName = @"Main Screen";
-@@ -647,17 +1172,30 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
+@@ -647,17 +1213,30 @@ void MVKSwapchain::initSurfaceImages(const VkSwapchainCreateInfoKHR* pCreateInfo
  }
  
  void MVKSwapchain::destroy() {

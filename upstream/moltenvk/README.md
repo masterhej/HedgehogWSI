@@ -20,14 +20,18 @@ Use an ephemeral `macos-external-arm64` buildlab workspace with
 repository root, run
 
 ```sh
-./upstream/moltenvk/build_moltenvk_macos.sh
+./upstream/moltenvk/build_moltenvk_macos.sh [--arch arm64|x86_64|universal] [--deployment-target 13.0]
 ```
 
 The script clones upstream into a fresh directory under `.cache/`, checks out
-the pin, applies both patches and runs `./fetchDependencies --macos`. It builds
-the Release macOS package for arm64 and verifies the dylib architecture.
-To clone from an existing full Git checkout, set `MOLTENVK_SOURCE` to its path.
-The source checkout stays unchanged. The build directory remains for inspection.
+the pin, applies both patches, and builds via full Xcode when active or Command
+Line Tools CMake + Ninja otherwise. It supports thin `arm64`, thin `x86_64`, or
+`universal` (`arm64 + x86_64`) builds, normalizes the install name to
+`@rpath/libMoltenVK.dylib`, ad-hoc signs the dylib, verifies architectures and
+metadata (`lipo`/`otool`/`vtool`/`codesign`), and writes
+`out/moltenvk-build/build_info.json`. To clone from an existing full Git
+checkout, set `MOLTENVK_SOURCE` to its path. The source checkout stays
+unchanged. The build directory remains for inspection.
 
 Keep `out/moltenvk-build/HedgehogMoltenVK_icd.json` beside
 `out/moltenvk-build/libMoltenVK.dylib`. The upstream manifest resolves
@@ -120,12 +124,19 @@ destruction and residency removal outside Metal completion callbacks.
   creation never wait for this handoff.
 - **Verified on live Apple M4 hardware (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`):**
   - `tools/m4_wsi_torture.cpp`: 100% PASS with 0 Metal API/shader errors and 0
-    `[mvk-warn]` / `[mvk-error]` messages across capability/mode queries,
-    `VK_EXT_swapchain_maintenance1` compatibility, 48-resize rapid swapchain
-    recreation storm (192 frames), 6 `IMMEDIATE <-> FIFO` mode switch cycles,
-    120-frame mutable `B8G8R8A8_SRGB` + finite `UINT64_MAX-1` acquire timeout +
-    `present_id2`/`present_wait2` + present fences, and 6 full swapchain
-    teardown lifecycles.
+    `[mvk-warn]` / `[mvk-error]` messages across both `MTLEvent` (`style=1`) and
+    `SingleQueue` (`style=0`, Rosetta 2 / CrossOver default) covering
+    capability/mode queries, `VK_EXT_swapchain_maintenance1` compatibility,
+    48-resize rapid swapchain recreation storm (192 frames), 6
+    `IMMEDIATE <-> FIFO` mode switch cycles, 120-frame mutable `B8G8R8A8_SRGB` +
+    finite `UINT64_MAX-1` acquire timeout + `present_id2`/`present_wait2` +
+    present fences, 40-frame 10-bit `VK_FORMAT_A2B10G10R10_UNORM_PACK32`, and 6
+    full swapchain teardown lifecycles.
   - `hedgehogwsi-bench` 720p windowed: `872.4 FPS` (`620.9` 1% low, `0.028 ms`
     submit) with `MVK_CONFIG_DECOUPLED_PRESENTATION=1` vs. `120.0 FPS`
     (`6.507 ms` submit) with `0`, and `120.0 FPS` (`6.490 ms` submit) in `FIFO`.
+  - CodeWeavers CrossOver 26.3.0 (Rosetta 2, zero edits to `CrossOver.app`; see
+    `tools/crossover/README.md`): Native Windows Vulkan jumped from `119.5 FPS`
+    to `5,913.7 FPS` (`SingleQueue`) / `7,883.0 FPS` (`MTLEvent`), and D3D11 via
+    `DXVK-macOS` jumped from `119.0 FPS` to `3,380.4 FPS` while `FIFO` stayed at
+    `119.3–119.8 FPS`.
