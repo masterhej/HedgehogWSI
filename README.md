@@ -1,213 +1,322 @@
-# HedgehogWSI 🦔⚡
+<div align="center">
 
-**Low-latency macOS Vulkan & Metal presentation, JIT frame pacing, and raw mouse input for Apple Silicon.**
+<img src="docs/assets/hedgehogwsi-icon.png" alt="HedgehogWSI" width="128" height="128" />
 
-Open-sourced under the **[MIT License](LICENSE)**.
+# HedgehogWSI
 
-![HedgehogWSI: How Decoupled Presentation & JIT Pacing Cut macOS Gaming Latency](docs/assets/hedgehogwsi-explainer.png)
+**Low-latency macOS presentation, JIT frame pacing, and raw mouse input for Vulkan, DirectX 8/9/10/11/12, and Metal on Apple Silicon.**
+
+[![Release](https://img.shields.io/github/v/release/masterhej/HedgehogWSI?style=for-the-badge&logo=github&label=Release&color=22d3ee&labelColor=0f172a)](https://github.com/masterhej/HedgehogWSI/releases)
+[![macOS Apple Silicon](https://img.shields.io/badge/Apple_Silicon-M1%20--%20M4%20arm64-10b981?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a)](#verified-apple-m4-benchmarks)
+[![Metal 3 & 4](https://img.shields.io/badge/Metal-3%20%26%204-38bdf8?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a)](#architecture-overview)
+[![Vulkan 1.4](https://img.shields.io/badge/Vulkan-MoltenVK%20%26%20KosmicKrisp-ef4444?style=for-the-badge&logo=vulkan&logoColor=white&labelColor=0f172a)](#2-native-macos-vulkan--real-3d-games)
+[![DirectX 8/9/9Ex](https://img.shields.io/badge/DirectX_8%2F9%2F9Ex-mtld3d%20%26%20WineD3D-06b6d4?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a)](#1-directx-8--9--10--11--windows-vulkan)
+[![DirectX 10/11/12](https://img.shields.io/badge/DirectX_10%2F11%2F12-DXMT%20%26%20DXVK-a78bfa?style=for-the-badge&logo=windows&logoColor=white&labelColor=0f172a)](#1-directx-8--9--10--11--windows-vulkan)
+
+[![CrossOver & Mach9](https://img.shields.io/badge/Wine-CrossOver%2026%2B%20%26%20Mach9-f59e0b?style=for-the-badge&labelColor=0f172a)](tools/crossover/README.md)
+[![Apple M4 Verified](https://img.shields.io/badge/Apple_M4-Up%20to%2071.7x%20Verified-10b981?style=for-the-badge&labelColor=0f172a)](#verified-apple-m4-benchmarks)
+[![VSync FIFO Intact](https://img.shields.io/badge/VSync_FIFO-Intact%20%7C%20--72%25%20Stall-34d399?style=for-the-badge&labelColor=0f172a)](#3-stall-elimination-vsync-on-jit-pacing--heavy-gpu-1-lows)
+[![Languages](https://img.shields.io/badge/Stack-C11%20%7C%20ObjC%2B%2B%20%7C%20Rust-64748b?style=for-the-badge&labelColor=0f172a)](#repository-structure)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22d3ee?style=for-the-badge&labelColor=0f172a)](LICENSE)
+
+<br/>
+
+[Overview](#what-is-hedgehogwsi) &bull;
+[Which Backend?](#which-backend-should-i-use) &bull;
+[Benchmarks & Charts](#verified-apple-m4-benchmarks) &bull;
+[Architecture](#architecture-overview) &bull;
+[Quickstart](#quickstart) &bull;
+[Docs & Credits](#further-technical-documentation)
+
+</div>
+
+<br/>
+
+![HedgehogWSI: Low-Latency macOS Gaming Presentation for Vulkan, DirectX 8-12 & Metal](docs/assets/hedgehogwsi-explainer.png)
 
 ---
 
 ## Origin Story: Built for SHADOWFRAG
 
-HedgehogWSI was originally engineered in-house for our own macOS renderer powering **[SHADOWFRAG](https://shadowfrag.com)**, a high-speed competitive arena shooter where every millisecond of input latency and 1% low stability directly affects gunfights. While bringing SHADOWFRAG to Apple Silicon, we hit a wall that affects Vulkan games across macOS: even with VSync disabled, Core Animation's 3-drawable queue capped presentation at 120 FPS and stalled the render loop for 6-8 ms on every frame.
+HedgehogWSI was originally engineered in-house for our own macOS renderer powering **[SHADOWFRAG](https://shadowfrag.com)**, a high-speed competitive arena shooter where every millisecond of input latency and 1% low stability directly affects gunfights. While bringing SHADOWFRAG to Apple Silicon, we hit a wall that affects Vulkan and DirectX games across macOS: even with VSync disabled, Core Animation's 3-drawable queue locked presentation at 120 FPS and stalled the game loop for 6-8 ms on every single frame.
 
-Once we built decoupled asynchronous presentation, pre-input JIT frame pacing, and raw uncoalesced mouse input to hit competitive PC-grade responsiveness in **[SHADOWFRAG](https://shadowfrag.com)**, it was obvious the exact same bottleneck was holding back the rest of macOS gaming. Rather than keeping that work private inside our own game engine, we extracted our presentation, pacing, and raw-input stack into this standalone, engine-independent MIT project (along with upstream patches for MoltenVK, Mesa KosmicKrisp, and SDL3) so every Mac gamer and developer can benefit from it.
-
----
-
-## What Is HedgehogWSI? (In Simple Gamer Terms)
-
-If you play Vulkan games on a Mac (through **MoltenVK** or **Mesa KosmicKrisp**), you may have noticed something weird: even on fast Apple Silicon (like an M4) and **even with VSync turned OFF**, games frequently get stuck at **120 FPS** and feel slightly sluggish or "floaty" compared to Windows or Linux.
-
-That happens because of how macOS's window compositor (**Core Animation** / `CAMetalLayer`) works:
-
-1. **The Problem:** macOS gives a window at most **3 screen drawables** at a time. When a Vulkan game finishes rendering a frame in under `1 ms`, stock MoltenVK and stock Mesa KosmicKrisp ask macOS for the next screen slot (`[CAMetalLayer nextDrawable]`) and **freeze the entire game loop for 6-8 ms** waiting for Core Animation to hand one back.
-   - In **stock MoltenVK**, that stall hides inside `vkQueueSubmit` (`5.4-6.5 ms` per frame).
-   - In **stock Mesa KosmicKrisp**, that stall happens directly inside `vkAcquireNextImageKHR` (`5.8-8.1 ms` per frame).
-   - Either way, your mouse input and rendered frame sit trapped in a queue for **8-16 ms** before ever reaching your monitor.
-2. **How HedgehogWSI Fixes VSync OFF (`IMMEDIATE` / `MAILBOX`):** Instead of rendering directly into macOS's tiny 3-slot queue, HedgehogWSI lets your game render into a **private ring of offscreen textures** at full GPU speed (`500-3,000+ FPS`), while a dedicated **asynchronous latest-completed-frame Metal 3 presenter** runs on its own high-priority thread. Older unshown frames are superseded automatically, and the instant macOS hands out a drawable, the presenter displays the **freshest completed frame** (`<1-2 ms` old).
-3. **How HedgehogWSI Fixes VSync ON (`FIFO`):** If you prefer tear-free VSync, HedgehogWSI **never breaks VSync** or silently drops frames. Instead, its **Just-In-Time (JIT) Frame Pacer** learns your display cadence and sleeps *before* the game reads your mouse and keyboard, cutting post-input stall by **-66.8% to -72.2%** while staying locked at `120.0 FPS`.
-4. **Raw Mouse & Scheduling:** HedgehogWSI also packages capture-scoped uncoalesced macOS mouse input (`CGEvent` / `GCMouse` with scroll-wheel protection) and `QOS_CLASS_USER_INTERACTIVE` / `NSActivityLatencyCritical` scheduling helpers.
-
-> **Important:** HedgehogWSI does **not** replace MoltenVK or Mesa KosmicKrisp, and it does not translate shaders or Vulkan draw calls. It upgrades the **WSI (Window System Integration)** presentation bridge that both drivers rely on, and also ships a standalone C11 SDK (`libhedgehog`) and an explicit Vulkan telemetry/pacing layer (`VK_LAYER_HEDGEHOG_macos_latency`) with **zero game-engine dependencies**.
+Once we built decoupled latest-frame presentation, pre-input JIT frame pacing, and raw uncoalesced mouse input to achieve competitive responsiveness in **[SHADOWFRAG](https://shadowfrag.com)**, it was obvious the exact same compositor bottleneck was holding back the rest of macOS gaming across native Vulkan, CrossOver, and Mach9. Rather than keeping that work private inside one game engine, we extracted our entire presentation, pacing, and raw-input stack into this standalone, engine-independent MIT project, along with clean opt-in upstream patches for **MoltenVK**, **Mesa KosmicKrisp**, **mtld3d**, **DXMT**, and **SDL3**.
 
 ---
 
-## Wait: Is That Just Bypassing a 120 FPS Lock, or Is It a Real Gain?
+## What Is HedgehogWSI?
 
-This is the most important question to answer honestly.
+If you play Vulkan or DirectX games on an Apple Silicon Mac, you have probably noticed that **even with VSync turned OFF**, fast games frequently lock to **120 FPS** and feel slightly delayed compared to Windows or Linux.
 
-**Short answer:** Yes, HedgehogWSI removes an artificial `120 FPS` `CAMetalLayer` presentation stall, **and removing that stall creates real, measurable latency and smoothness gains**, while still having clear physical limits.
+That happens inside macOS's window compositor (**Core Animation** / `CAMetalLayer`):
 
-### What It Does *Not* Do
-HedgehogWSI is **not** magic shader acceleration. If an Apple M4 GPU already takes `0.7 ms` to draw a 3D frame offscreen, HedgehogWSI does not make the shaders run 10× faster. What it stops is macOS forcing your game to sit frozen for **6-8 ms of dead air** on top of that `0.7 ms` frame.
+1. **The Bottleneck:** macOS allocates at most **3 screen drawables** per window. When a game finishes rendering a frame in `<1 ms`, stock drivers call `[CAMetalLayer nextDrawable]` on the render or present path and **freeze the game loop for 6-8 ms** waiting for Core Animation to recycle a drawable.
+   - In **stock MoltenVK**, that stall hides inside `vkQueueSubmit` (`5.4-6.5 ms`).
+   - In **stock Mesa KosmicKrisp**, that stall blocks `vkAcquireNextImageKHR` (`5.8-8.1 ms`).
+   - In **stock `mtld3d` / DXMT / WineD3D**, that stall blocks `Present()` (`7.9-8.3 ms`).
+   - Either way, your mouse input and rendered frame sit trapped in a queue for **8-16 ms** before scanout.
+2. **How HedgehogWSI Fixes Uncapped Presentation (`VSync OFF`):** Instead of blocking the producer on Core Animation's 3-drawable limit, HedgehogWSI's opt-in presenters let your game render freely while superseding older unshown frames, displaying only the **freshest completed frame** (`<1 ms` old) the instant macOS hands out a drawable:
+   - **MoltenVK, Mesa KosmicKrisp, DXMT & `libhedgehog`:** bounded mutex/condvar **asynchronous latest-completed-frame Metal presenter** using a private texture ring and dedicated presenter thread.
+   - **`mtld3d` (DirectX 8 / 9 / 9Ex):** **zero-copy single-queue latest-frame supersession + post-`nextDrawable` late-latch** (`present.immediateLatest = true`), requiring **0 new threads, 0 new `MTLCommandQueue`s, 0 extra VRAM rings, and 0 steady-state per-frame blits**.
+3. **How HedgehogWSI Fixes VSync ON (`FIFO`):** HedgehogWSI **never breaks VSync** or silently drops `FIFO` frames. Its **Just-In-Time (JIT) Frame Pacer** learns your display cadence and sleeps *before* input sampling, cutting post-input wait by **-66.8% to -72.2%** at locked `120.0 FPS`.
+4. **Raw Mouse Input & Scheduling:** Includes capture-scoped uncoalesced macOS mouse input (`CGEvent` / `GCMouse` with scroll-wheel protection) and `QOS_CLASS_USER_INTERACTIVE` / `NSActivityLatencyCritical` scheduling helpers.
 
-### Why Removing That Stall *Is* a Real Gameplay Win (Not Just a Bigger FPS Counter)
-1. **Much fresher aim & movement at scanout (Fast Sync / `MAILBOX` effect):** When a game is frozen at `120 FPS` behind a 3-slot queue, the frame your monitor scans out can reflect mouse input that is **8-16 ms old**, even on a 60 Hz or 120 Hz screen. With decoupled presentation, the game samples your mouse and renders **500-2,000+ times per second** into a private ring, so when the monitor refreshes, it displays a frame rendered **<1-2 ms** earlier. That is the exact same reason competitive players on Windows and Linux run 300-1,000+ FPS on 60/120/144 Hz monitors.
-2. **Actually feeding high-refresh monitors (144 / 240 / 360 Hz):** Stock MoltenVK and stock KosmicKrisp were both stuck at `120.0 FPS` even with VSync OFF. Decoupled presentation lifts that ceiling so high-refresh displays receive real frames past 120 Hz.
-3. **Far cleaner 1% lows (less micro-stutter):** Removing `nextDrawable` waits eliminates `10-16 ms` compositor hiccups, boosting **1% lows by 4.3×-14.8×** across unmodified 3D workloads (`SaschaWillems/Vulkan` 1% lows jump from `~105 FPS` to `603-1,554 FPS` on KosmicKrisp).
-4. **Real latency reduction even with VSync ON (locked `120.0 FPS`):** Under strict `FIFO` VSync, FPS stays locked at `120.0 FPS` and nothing is bypassed, yet `libhedgehog`'s pre-input JIT pacer still cuts post-input wait by **-72.2%** on MoltenVK (`6.50 → 1.81 ms`) and **-66.8%** on KosmicKrisp (`6.55 → 2.18 ms`).
-
-### Honest Limits (Where HedgehogWSI Will *Not* Help)
-- **Heavy GPU-bound AAA games (<60-120 FPS):** If a game already takes `20 ms` per frame (`50 FPS`) purely on GPU shader or pixel-fill work, `CAMetalLayer` is not the bottleneck and decoupled presentation will not increase framerate.
-- **Higher uncapped GPU power & heat:** Rendering `900+ FPS` instead of idling at `120 FPS` keeps the GPU actively drawing frames. On battery or fanless laptops, use an in-game FPS cap or VSync + JIT pacing when power/thermals matter.
-- **Software telemetry scope:** Every latency and stall measurement in [`benchmarks/`](benchmarks/) comes from live Apple M4 Vulkan-layer call timings (`VK_LAYER_HEDGEHOG_macos_latency`) and per-frame timing logs, rather than physical mouse-switch-to-monitor photodiode capture (which remains future hardware validation).
-- **macOS packaging realities:** Apps that link `libMoltenVK.dylib` directly bypass the Khronos Vulkan loader, and notarized Hardened Runtime apps enforce Library Validation against externally injected dylibs. That is why HedgehogWSI ships clean, opt-in upstream patches for MoltenVK, Mesa KosmicKrisp, and SDL3 rather than relying on fragile implicit-layer hacks.
+> **100% Opt-In by Default:** Every single patch in HedgehogWSI defaults to **OFF** (`0` / `false`). Identical-binary controls with the feature disabled match stock drivers within `<0.1%`, and all VSync (`FIFO` / `SyncInterval >= 1`), `present.maxFps`, and `present.clock` modes stay strictly untouched.
 
 ---
 
-## Plain-English Gamer Glossary
+## Which Backend Should I Use?
 
-| Term | What It Actually Means |
-|---|---|
-| **WSI (Window System Integration)** | The bridge between a 3D graphics API (like Vulkan) and your operating system's window manager that hands finished frames from the GPU to your monitor. |
-| **Vulkan & Metal** | Graphics APIs that let games talk to GPUs. Cross-platform games often use **Vulkan**; Apple Silicon Macs speak **Metal** natively. |
-| **MoltenVK & Mesa KosmicKrisp** | Two Vulkan-on-Metal drivers for macOS. **MoltenVK** is Khronos's long-standing translation library; **Mesa KosmicKrisp** is Mesa's native NIR-to-MSL Vulkan driver built for Apple Silicon's Metal 4 pipeline. |
-| **`CAMetalLayer` & `nextDrawable`** | macOS Core Animation's screen surface and its "give me a screen buffer" call. It holds at most 3 drawables; calling it directly from your game loop freezes the game whenever all 3 are busy. |
-| **`FIFO` (VSync ON)** | First-In, First-Out presentation. Every rendered frame is shown in order on monitor refresh, giving zero screen tearing at a fixed refresh cadence. HedgehogWSI keeps `FIFO` strictly intact. |
-| **`IMMEDIATE` & `MAILBOX` (Fast Sync)** | Low-latency present modes. **`IMMEDIATE`** submits right away without waiting for vertical blanking; **`MAILBOX`** stays vsync-aligned while letting the game overwrite older unshown frames so only the newest completed frame hits the screen. |
-| **1% Lows** | The average framerate of your **slowest 1% of frames**. A game at 120 average FPS with bad 1% lows feels hitchy; high 1% lows mean consistently smooth aim and motion. |
-| **JIT Frame Pacer** | *Just-In-Time* frame pacing (similar in spirit to NVIDIA Reflex / AMD Anti-Lag pacing). For VSync ON, it puts the wait *before* reading your mouse/keyboard so your clicks don't sit waiting inside a queue. |
-| **Input-to-Photon Latency** | The total time from moving your mouse or pressing a key until the resulting pixel actually changes on your monitor. |
+Pick the row that matches your game and runtime:
+
+| Target Game / API | Runtime Environment | Recommended HedgehogWSI Path | Opt-In Switch | Headline M4 Gain |
+| --- | --- | --- | --- | --- |
+| **DirectX 8 / 9 / 9Ex** *(32-bit & 64-bit, legacy `Reset()` works!)* | **Mach9 v0.8.0+** or **CrossOver Preview arm64** | [`upstream/mtld3d/`](upstream/mtld3d/README.md) (`mtld3d` v0.19.1) | `present.immediateLatest = true` | `119.9 -> 8,594 FPS` (**71.7x**) |
+| **DirectX 9 / 9Ex** *(32-bit WoW64 & 64-bit, zero extra PE DLLs)* | **CrossOver 26.3** *(Intel/Rosetta `x86_64` bottles)* | [`apply_crossover.sh --backend moltenvk --dx9`](tools/crossover/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `119.1 -> 5,307 FPS` (**44.6x**) |
+| **DirectX 10 / 11** *(native Metal accuracy, HDR10/EDR, MetalFX)* | **CrossOver 26.3+** *(x64 & 32-bit WoW64)* | [`upstream/dxmt/`](upstream/dxmt/README.md) (`--backend dxmt-async`) | `DXMT_ASYNC_PRESENT=1` | `119.9 -> 1,794 FPS` (**15.0x**) |
+| **DirectX 10 / 11** *(maximum uncapped FPS via Vulkan)* | **CrossOver 26.3+** *(x64)* | [`apply_crossover.sh --backend dxvk`](tools/crossover/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `119.0 -> 3,380 FPS` (**28.4x**) |
+| **DirectX 12** *(forward-looking source patch)* | Upstream DXMT HEAD (`f9bff57`) | [`upstream/dxmt/patches/head/`](upstream/dxmt/README.md) | `DXMT_ASYNC_PRESENT=1` | Patch series *(no live DX12 claim)* |
+| **Windows Vulkan** | **CrossOver 26.3+** | [`apply_crossover.sh --backend moltenvk`](tools/crossover/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `119.5 -> 7,883 FPS` (**66.0x**) |
+| **Native macOS Vulkan** *(Metal 4, highest 1% lows)* | Apple Silicon **macOS 26+** | [`upstream/kosmickrisp/`](upstream/kosmickrisp/README.md) | `MESA_VK_WSI_METAL_DECOUPLED=true` | `120 -> 2,785 FPS` (**23.2x**) |
+| **Native macOS Vulkan** *(universal Metal 3, macOS 13+)* | Apple Silicon **macOS 13+** | [`upstream/moltenvk/`](upstream/moltenvk/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `120 -> 3,173 FPS` (**26.4x**) |
+| **VSync ON (`FIFO`) Pacing / Telemetry / Raw Input** | Any macOS Vulkan or SDL3 app | `libhedgehog` + `VK_LAYER_HEDGEHOG_macos_latency` + [`upstream/sdl3/`](upstream/sdl3/README.md) | Explicit SDK / Layer / SDL hints | **-72.2%** post-input stall |
 
 ---
 
-## Verified Apple M4 Benchmarks (4-Way Head-to-Head)
+## Verified Apple M4 Benchmarks
 
-All numbers below were measured on live **Apple M4 Mac mini** hardware (10-core Apple M4 GPU, 16 GiB unified memory, GPU Family Metal 4 / Apple 9, macOS `27.2.1` `arm64`, 1080p @ 60 Hz display) using **completely standalone benchmarks and unmodified / open-source third-party Vulkan titles**. Identical-binary controls (`DECOUPLED=0`) matched stock drivers within `<0.1%` across every workload.
+Every chart and table below comes directly from live **Apple M4 Mac mini** hardware (10-core Apple M4 GPU, 16 GiB unified memory, GPU Family Metal 4 / Apple 9) using standalone zero-dependency benchmarks and unmodified open-source 3D Vulkan games.
 
-### 1. Throughput & 1% Lows: Stock vs. HedgehogWSI (MoltenVK `1.4.2` & Mesa KosmicKrisp `cad5ef5`)
+### 1. DirectX 8 / 9 / 10 / 11 & Windows Vulkan
+
+![DirectX 8 / 9 / 10 / 11 and Windows Vulkan on Apple M4](docs/assets/chart-directx-macos.svg)
+
+<details>
+<summary><b>Expand full verified DirectX & Windows Vulkan tables (mtld3d 18 cases + CrossOver 26.3 matrix)</b></summary>
+
+#### DirectX 8 / 9 / 9Ex via Patched `mtld3d` v0.19.1 (`Mach9 v0.8.0` arm64 Wine, `PROD=1` Bundle, `1280x720`)
+
+*Methodology note: All 18 cases ran with zero errors, zero warnings, and zero panics in `mtld3d` logs (`214/214` e2e tests + `make check` + `make PROD=1 bundle` all green). Because the lab Mac mini GUI session was screen-locked, `debug.presentOccluded=true` was set identically on both A and B arms so `mtld3d` executed the real `CAMetalLayer.nextDrawable()` presentation path, verified by stock controls locking to the exact Core Animation 3-drawable `119.94 FPS` / `8.22 ms` `Present()` ceiling.*
+
+| Workload | Stock (`immediateLatest=false`) | **Patched (`immediateLatest=true`)** | Speedup / Result |
+| --- | ---: | ---: | --- |
+| 32-bit x86 D3D9 `DISCARD` (`lat=auto`) | `119.94 FPS` *(1% low `75.29`, `Present` `8.236 ms`)* | **`8,594.18 FPS`** *(1% low `274.89`, `Present` `0.093 ms`, `f_p50` `0.071 ms`)* | **71.7x FPS**, **88.6x lower `Present()`** |
+| 32-bit x86 D3D9 `DISCARD` (`maxFrameLatency=1`) | `119.94 FPS` | **`6,205.19 FPS`** *(1% low `329.91`, `Present` `0.134 ms`)* | **51.7x FPS**, **4.38x higher 1% low** |
+| 32-bit x86 D3D9Ex `FLIPEX` | `119.89 FPS` *(1% low `78.53`, `Present` `8.219 ms`)* | **`8,567.29 FPS`** *(1% low `365.79`, `Present` `0.093 ms`)* | **71.5x FPS**, **4.66x higher 1% low** |
+| 32-bit x86 Legacy D3D9 `--reset-stress 4` | `114.51 FPS` *(1% low `15.77`)* | **`8,611.51 FPS`** *(1% low `277.79`)* | **75.2x FPS**, **`4/4` live legacy `Reset()` passed** |
+| 32-bit x86 D3D9Ex `--reset-stress 4` | - | **`7,918.84 FPS`** *(1% low `278.67`, `Present` `0.102 ms`)* | **`4/4` live `ResetEx()` passed** |
+| 32-bit x86 Heavy `--fill-passes 64` (`lat=1` / `lat=3`) | `119.75 FPS` *(1% low `40.57`, `Present` `7.890 ms`)* | **`4,340.59 FPS`** (`889.08` 1% low) / **`6,595.52 FPS`** (`354.07` 1% low) | **36.2x / 55.1x FPS**, **21.9x higher 1% low** |
+| 64-bit x64 ARM64X D3D9 `DISCARD` | `119.94 FPS` *(1% low `79.83`, `Present` `8.222 ms`)* | **`8,111.17 FPS`** *(1% low `225.52`, `Present` `0.102 ms`)* | **67.6x FPS**, **80.6x lower `Present()`** |
+| 64-bit x64 ARM64X D3D9Ex `FLIPEX` | `119.99 FPS` *(1% low `62.85`, `Present` `8.215 ms`)* | **`7,943.05 FPS`** *(1% low `274.33`, `Present` `0.104 ms`)* | **66.2x FPS**, **4.36x higher 1% low** |
+| Strict Paced Controls (`SyncInterval=1`, `maxFps=60`, `clock=60`) | - | **`60.00 FPS`** (`16.67 ms` across all 3 controls) | **Zero bypass confirmed** |
+
+#### CrossOver 26.3.0 Matrix (`1280x720`, Rosetta 2, Unmodified `/Applications/CrossOver.app`)
+
+| API / Translation Path | Verified Result | Scope & Correctness |
+| --- | --- | --- |
+| **DirectX 9/9Ex** via WineD3D Vulkan + MoltenVK 1.4.3 | x64 D3D9 `119.25 -> 5,063.18 FPS` (**42.5x**); x64 D3D9Ex `118.73 -> 4,575.68 FPS` (**38.5x**); x86 WoW64 `119.12 -> 5,307.46 FPS` (**44.6x**) | Zero extra PE DLLs; `4/4` `ResetEx()` passed; `SyncInterval=1` untouched (`119.53 FPS`) |
+| **DirectX 10/11** via Patched DXMT v0.72 Async | x64 default `lat=3` `119.94 -> 757.21 FPS` (**6.31x**); `lat=8` `1,794.48 FPS` (**14.96x**); HDR `rgb10a2` `764.26 FPS`; FP16 `rgba16f` `620.88 FPS`; x86 WoW64 `461.91 FPS` (**3.86x**) | Zero new `winemetal` exports; `46/46` serial checks, `6/6` resizes, mode switch passed; `SyncInterval=1` untouched (`119.28 FPS`) |
+| **DirectX 10/11** via DXVK-macOS + MoltenVK 1.4.3 | `119.0 -> 3,380.4 FPS` (**28.4x**, 1% low `1,162.4`, `Present` `0.291 ms`) | `SyncInterval=1` FIFO untouched (`119.3 FPS`) |
+| **Native Windows Vulkan** via MoltenVK 1.4.3 | `119.5 -> 5,913.7 FPS` (`SingleQueue`) / **`7,883.0 FPS`** (`MTLEvent`, **66.0x**) | `bgra8`, `bgra8_srgb`, `rgb10a2` verified; FIFO untouched (`119.8 FPS`) |
+| **DirectX 12** via DXMT HEAD (`f9bff57`) | Shared D3D11 + D3D12 `AsyncMetalPresenter` patch series | Source patch only; no live D3D12 performance number is claimed |
+
+</details>
+
+---
+
+### 2. Native macOS Vulkan & Real 3D Games
+
+![Native macOS Vulkan and Real 3D Games on Apple M4](docs/assets/chart-vulkan-games.svg)
+
+<details>
+<summary><b>Expand full 4-way MoltenVK vs. Mesa KosmicKrisp benchmark table</b></summary>
 
 | Workload (Uncapped `IMMEDIATE`) | Stock MoltenVK `1.4.2` | **HedgehogWSI MoltenVK** | Stock KosmicKrisp `cad5ef5` | **HedgehogWSI KosmicKrisp** | Highlight |
-|---|---:|---:|---:|---:|---|
-| **`hedgehogwsi-bench` 720p Windowed** | 120.0 FPS *(105.0 1% low)* | **880.7 FPS** *(640.9 1% low)* | 120.0 FPS *(104.3 1% low)* | **1,414.1 FPS** *(766.3 1% low)* | **11.78× FPS** (`100.9%` of offscreen ceiling) |
-| **`hedgehogwsi-bench` 1050p Fullscreen** | 120.0 FPS *(108.1 1% low)* | **760.0 FPS** *(646.2 1% low)* | 120.0 FPS *(105.3 1% low)* | **842.3 FPS** *(559.2 1% low)* | **7.02× FPS** (`99.2%` of offscreen ceiling) |
-| **`hedgehogwsi-bench` Heavy 4× Fill** | 118.5 FPS *(1050p, 105.0 1%)* | **256.8 FPS** *(1050p, 209.7 1%)* | 120.0 FPS *(720p ctrl, 105.4 1%)* | **486.5 FPS** *(720p, 256.9 1%)* | **2.17×** (MVK 1050p) / **4.05×** (KK 720p) |
-| **`Quake3e` + `OpenArena 0.8.8` 720p** *(prebuilt binary)* | 120.0 FPS | **2,093.7 FPS** | *N/A*\* | *N/A*\* | **17.45× FPS** (zero recompilation) |
-| **`Quake3e` + `OpenArena 0.8.8` 1080p FS** *(prebuilt binary)* | 120.0 FPS | **1,921.9 FPS** | *N/A*\* | *N/A*\* | **16.02× FPS** (zero recompilation) |
-| **`vkQuake 1.37.0` + `LibreQuake` 720p `demo1`** | 120.0 FPS | **507.5 FPS** | 120.0 FPS | **945.6 FPS** | **7.88× FPS** (**1.86×** faster on KK vs. MVK) |
-| **`vkQuake 1.37.0` + `LibreQuake` 1080p FS `demo1`** | 120.0 FPS | **339.6 FPS** | 120.0 FPS | **748.8 FPS** | **6.24× FPS** (**2.20×** faster on KK vs. MVK) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **`hedgehogwsi-bench` 720p Windowed** | 120.0 FPS *(105.0 1% low)* | **880.7 FPS** *(640.9 1% low)* | 120.0 FPS *(104.3 1% low)* | **1,414.1 FPS** *(766.3 1% low)* | **11.78x FPS** (`100.9%` of offscreen ceiling) |
+| **`hedgehogwsi-bench` 1050p Fullscreen** | 120.0 FPS *(108.1 1% low)* | **760.0 FPS** *(646.2 1% low)* | 120.0 FPS *(105.3 1% low)* | **842.3 FPS** *(559.2 1% low)* | **7.02x FPS** (`99.2%` of offscreen ceiling) |
+| **`hedgehogwsi-bench` Heavy 4x Fill** | 118.5 FPS *(1050p, 105.0 1%)* | **256.8 FPS** *(1050p, 209.7 1%)* | 120.0 FPS *(720p ctrl, 105.4 1%)* | **486.5 FPS** *(720p, 256.9 1%)* | **2.17x** (MVK 1050p) / **4.05x** (KK 720p) |
+| **`Quake3e` + `OpenArena 0.8.8` 720p** *(prebuilt)* | 120.0 FPS | **2,093.7 FPS** | *N/A*\* | *N/A*\* | **17.45x FPS** (zero recompilation) |
+| **`Quake3e` + `OpenArena 0.8.8` 1080p FS** *(prebuilt)* | 120.0 FPS | **1,921.9 FPS** | *N/A*\* | *N/A*\* | **16.02x FPS** (zero recompilation) |
+| **`vkQuake 1.37.0` + `LibreQuake` 720p `demo1`** | 120.0 FPS | **507.5 FPS** | 120.0 FPS | **945.6 FPS** | **7.88x FPS** (**1.86x** faster on KK vs. MVK) |
+| **`vkQuake 1.37.0` + `LibreQuake` 1080p FS `demo1`** | 120.0 FPS | **339.6 FPS** | 120.0 FPS | **748.8 FPS** | **6.24x FPS** (**2.20x** faster on KK vs. MVK) |
 | **`SaschaWillems` `deferred` (720p)** | 120.0 FPS *(105.5 1% low)* | **1,255.6 FPS** *(683.3 1% low)* | 120.0 FPS *(103.4 1% low)* | **1,139.4 FPS** *(887.2 1% low)* | **+29.8% higher 1% low** on KK vs. MVK |
 | **`SaschaWillems` `instancing` (720p)** | 120.0 FPS *(107.2 1% low)* | **961.7 FPS** *(459.1 1% low)* | 120.0 FPS *(105.3 1% low)* | **895.5 FPS** *(603.5 1% low)* | **+31.5% higher 1% low** on KK vs. MVK |
-| **`SaschaWillems` `shadowmapping` (720p)** | 120.0 FPS *(106.2 1% low)* | **3,172.9 FPS** *(839.8 1% low)* | 120.0 FPS *(105.0 1% low)* | **2,784.6 FPS** *(1,440.7 1% low)* | **23.2×-26.4× FPS**, **+71.6% 1% low** on KK |
-| **`SaschaWillems` `pbrtexture` (720p)** | 120.0 FPS *(106.2 1% low)* | **2,810.5 FPS** *(1,099.4 1% low)* | 120.0 FPS *(105.1 1% low)* | **2,768.3 FPS** *(1,553.8 1% low)* | **23.1×-23.4× FPS**, **+41.3% 1% low** on KK |
+| **`SaschaWillems` `shadowmapping` (720p)** | 120.0 FPS *(106.2 1% low)* | **3,172.9 FPS** *(839.8 1% low)* | 120.0 FPS *(105.0 1% low)* | **2,784.6 FPS** *(1,440.7 1% low)* | **23.2x-26.4x FPS**, **+71.6% 1% low** on KK |
+| **`SaschaWillems` `pbrtexture` (720p)** | 120.0 FPS *(106.2 1% low)* | **2,810.5 FPS** *(1,099.4 1% low)* | 120.0 FPS *(105.1 1% low)* | **2,768.3 FPS** *(1,553.8 1% low)* | **23.1x-23.4x FPS**, **+41.3% 1% low** on KK |
 
-*\*Honest upstream compatibility note: Prebuilt `Quake3e` uses legacy macOS `SDL2`, which requires the deprecated MoltenVK-only `VK_MVK_macos_surface` extension not exposed by Mesa KosmicKrisp (which uses modern `VK_EXT_metal_surface`). Bridging via `sdl2-compat`→SDL3 allows KosmicKrisp enumeration, after which `Quake3e` hits an identical upstream crash during device/swapchain init on stock unpatched KosmicKrisp `cad5ef5`.*
+*\*Prebuilt `Quake3e` uses legacy macOS `SDL2` requiring deprecated MoltenVK-only `VK_MVK_macos_surface`, whereas KosmicKrisp implements modern `VK_EXT_metal_surface`.*
 
-### 2. Stall Attribution, VSync JIT Pacer & Metal Validation
-
-| Verification Metric (Live Apple M4) | Stock Driver | **HedgehogWSI** | Delta / Result |
-|---|---:|---:|---|
-| **MoltenVK `vkQueueSubmit` stall** (`hedgehogwsi-bench` 720p) | `6.507 ms` | **`0.030 ms`** | **217× lower submit stall** |
-| **MoltenVK `vkQueueSubmit` stall** (`Quake3e` 720p, layer) | `5.362 ms` | **`0.080 ms`** | **67× lower submit stall** |
-| **KosmicKrisp `vkAcquireNextImageKHR` stall** (`hedgehogwsi-bench`, layer) | `8.102 ms` | **`0.000155 ms`** (`155 ns`) | **52,274× lower acquire stall** |
-| **KosmicKrisp `vkAcquireNextImageKHR` stall** (`vkQuake demo1`, layer) | `5.840 ms` | **`0.001 ms`** | **5,840× lower acquire stall** |
-| **VSync ON (`FIFO`) + `libhedgehog` JIT Pacer (MoltenVK)** | `120.0 FPS`, `6.500 ms` post-input stall | **`119.9 FPS`, `1.807 ms` stall** (`6.396 ms` JIT sleep) | **-72.2% post-input stall** (FIFO intact) |
-| **VSync ON (`FIFO`) + `libhedgehog` JIT Pacer (KosmicKrisp)** | `120.0 FPS`, `6.552 ms` post-input stall | **`119.7 FPS`, `2.176 ms` stall** (`5.996 ms` JIT sleep) | **-66.8% post-input stall** (FIFO intact) |
-| **Metal API + GPU Shader Validation (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`)** | - | **4/4 MoltenVK + 6/6 KosmicKrisp PASS** | **0 errors**, **0 warnings**, ASan+UBSan **5/5 PASS** |
-
-Full raw methodology, sweep tables, and BuildLab run IDs live in:
-- [`benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md`](benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md): 4-way KosmicKrisp vs. MoltenVK head-to-head report
-- [`benchmarks/third_party_games_m4_2026-12-12.md`](benchmarks/third_party_games_m4_2026-12-12.md): `Quake3e`, `vkQuake`, and `SaschaWillems/Vulkan` MoltenVK report
-- [`benchmarks/apple_m4_2026-12-12.md`](benchmarks/apple_m4_2026-12-12.md): Controlled Phase 0 confounder sweep, JIT pacer, Metal validation, and ASan/UBSan report
+</details>
 
 ---
 
-## Repository Structure
+### 3. Stall Elimination, VSync ON JIT Pacing & Heavy GPU 1% Lows
 
-| Path | Purpose |
-|---|---|
-| `include/hedgehogwsi/`, `src/` | **`libhedgehog`** standalone C11 SDK (`hwsi_pacer.h`, `hwsi_presenter.h`, `hwsi_input.h`) with native Metal 3 async presenter and macOS raw-input/QoS helpers. |
-| `src/layer/` | **`VK_LAYER_HEDGEHOG_macos_latency`** explicit Vulkan layer for non-invasive per-stage stall attribution (`acquire` / `submit` / `present`), closed-loop pacing, and optional `VK_AMD_anti_lag` pre-input sleep. |
-| `bench/` | **`hedgehogwsi-bench`** standalone Vulkan + SDL3 WSI benchmark and confounder sweep with JSON telemetry. |
-| `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and `arm64`/`x86_64`/`universal` build script. |
-| `upstream/dxmt/` | Local audited `git format-patch` series for DXMT v0.72 (`3d8d2aa`, D3D10/11 CrossOver 26.3 ABI) and HEAD (`f9bff57`, D3D11 + D3D12), plus a reproducible x64/x32 native Windows PE build script. |
-| `upstream/kosmickrisp/` | Audited 3-commit bisectable `git format-patch` series against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=true` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
-| `upstream/sdl3/` | Local DCO-signed `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
-| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone Windows x64/x86 D3D9/D3D11/Vulkan A/B benchmarks (`win_d3d9_bench.cpp`, `win_d3d11_bench.cpp`, `win_vk_bench.cpp`). |
-| `docs/`, `benchmarks/` | Architecture guide, benchmark methodology, upstream roadmap, infographic asset, and M4 hardware reports. |
+![Stall Collapse, VSync ON JIT Pacing and Heavy GPU 1% Lows](docs/assets/chart-latency-vsync.svg)
+
+<details>
+<summary><b>Expand verification, Metal debug/shader validation, ASan/UBSan & e2e gate summary</b></summary>
+
+| Verification Metric (Live Apple M4) | Stock Driver | **HedgehogWSI** | Delta / Result |
+| --- | ---: | ---: | --- |
+| **MoltenVK `vkQueueSubmit` stall** (`hedgehogwsi-bench` 720p) | `6.507 ms` | **`0.030 ms`** | **217x lower submit stall** |
+| **MoltenVK `vkQueueSubmit` stall** (`Quake3e` 720p, layer) | `5.362 ms` | **`0.080 ms`** | **67x lower submit stall** |
+| **KosmicKrisp `vkAcquireNextImageKHR` stall** (`hedgehogwsi-bench`, layer) | `8.102 ms` | **`0.000155 ms`** (`155 ns`) | **52,274x lower acquire stall** |
+| **KosmicKrisp `vkAcquireNextImageKHR` stall** (`vkQuake demo1`, layer) | `5.840 ms` | **`0.001 ms`** | **5,840x lower acquire stall** |
+| **`mtld3d` 32-bit DX9 `Present()` stall** (`win_d3d9_bench_x86`) | `8.236 ms` | **`0.093 ms`** | **88.6x lower present stall** |
+| **VSync ON (`FIFO`) + `libhedgehog` JIT Pacer (MoltenVK)** | `120.0 FPS`, `6.500 ms` stall | **`119.9 FPS`, `1.807 ms` stall** (`6.396 ms` JIT sleep) | **-72.2% post-input stall** (FIFO intact) |
+| **VSync ON (`FIFO`) + `libhedgehog` JIT Pacer (KosmicKrisp)** | `120.0 FPS`, `6.552 ms` stall | **`119.7 FPS`, `2.176 ms` stall** (`5.996 ms` JIT sleep) | **-66.8% post-input stall** (FIFO intact) |
+| **Metal API + GPU Shader Validation (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`)** | - | **4/4 MoltenVK + 6/6 KosmicKrisp PASS** | **0 errors**, **0 warnings**, ASan+UBSan **5/5 PASS** |
+| **`mtld3d` Official Gates (`make check` + `test-unit` + Main Thread Checker e2e + `PROD=1 bundle`)** | - | **214/214 e2e PASS** (`69` native + `81` i686 + `64` ARM64X) | Clippy `nursery`+`pedantic` `-D warnings`, `723` files audit clean |
+
+</details>
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    subgraph Native["Native macOS Games & Engines"]
+        VK["Vulkan 1.4 Apps & Engines"]
+        SDL["SDL3 Raw Mouse & QoS"]
+    end
+
+    subgraph Rosetta["CrossOver 26.3 (Rosetta 2 x86_64)"]
+        DX11["DirectX 10 / 11"]
+        DX9R["DirectX 9 / 9Ex"]
+        WVK["Windows Vulkan"]
+    end
+
+    subgraph ARM64Wine["Mach9 v0.8.0+ & CrossOver Preview (arm64 Wine)"]
+        DX9A["DirectX 8 / 9 / 9Ex (32-bit i686 & 64-bit ARM64X)"]
+    end
+
+    subgraph Presenters["HedgehogWSI Opt-In Presentation and Pacing Layer"]
+        KK["Mesa KosmicKrisp - Async Latest-Frame (Metal 4)"]
+        MVK["Patched MoltenVK 1.4.3 - Async Latest-Frame (Metal 3)"]
+        DXMT["Patched DXMT v0.72 / HEAD - Async Latest-Frame (DX10-12)"]
+        MTL["Patched mtld3d v0.19.1 - Zero-Copy Single-Queue Late-Latch"]
+        JIT["libhedgehog C11 SDK - VSync FIFO JIT Pacer and Layer"]
+    end
+
+    subgraph Apple["Apple Silicon GPU & Compositor"]
+        CA["CAMetalLayer (3-Drawable Core Animation Pool)"]
+        DISP["60 / 120 / 144 / 240+ Hz Display Scanout"]
+    end
+
+    VK --> KK
+    VK --> MVK
+    VK --> JIT
+    SDL --> DISP
+    WVK --> MVK
+    DX9R -- "WineD3D Vulkan" --> MVK
+    DX11 -- "DXMT Async" --> DXMT
+    DX11 -- "DXVK-macOS" --> MVK
+    DX9A --> MTL
+
+    KK --> CA
+    MVK --> CA
+    DXMT --> CA
+    MTL --> CA
+    JIT --> CA
+    CA --> DISP
+```
+
+### Real Gain vs. Honest Limits
+
+- **Why removing the `120 FPS` stall is a real gameplay win:** Even on a 60 Hz or 120 Hz monitor, rendering 500-8,594 FPS into a latest-frame ring cuts frame age at scanout from `8-16 ms` down to `<1-2 ms`, feeds 144-360 Hz displays past 120 Hz, and boosts 1% lows by **3.2x-21.9x** (including heavy GPU-bound `--fill-passes 64` scenes). Under strict `FIFO` VSync, `libhedgehog`'s pre-input JIT pacer cuts post-input wait by **-67% to -72%** without dropping a single frame.
+- **Honest physical limits:** HedgehogWSI is not shader acceleration; if an AAA workload already takes `20 ms` (`50 FPS`) purely on GPU shader work, `CAMetalLayer` is not the bottleneck. Rendering uncapped frames uses more GPU power and heat; use VSync + JIT pacing or an FPS cap when battery/thermals matter. All latency metrics are software call-timing and per-frame telemetry rather than physical photodiode measurements.
 
 ---
 
 ## Quickstart
 
-### 1. Build & Test `libhedgehog`, Vulkan Layer, and `hedgehogwsi-bench` (macOS or Linux)
+### 1. DirectX 8 / 9 / 9Ex via Patched `mtld3d` (Mach9 `v0.8.0+` & CrossOver Preview arm64)
+```bash
+# Build the official PROD=1 release bundle (mtld3d.tar.xz) on Apple Silicon macOS:
+./upstream/mtld3d/build_mtld3d_macos.sh
+
+# Enable the zero-copy single-queue latest-frame presenter per launch or in mtld3d.conf:
+MTLD3D_CONFIG="present.immediateLatest=true" wine your_d3d9_game.exe
+```
+See [`upstream/mtld3d/README.md`](upstream/mtld3d/README.md) for Mach9 builtin and CrossOver Preview arm64 `WINEDLLPATH` install steps.
+
+### 2. CrossOver 26+ Bottles: DirectX 9/9Ex, DirectX 10/11 & Windows Vulkan (Zero Edits to `CrossOver.app`)
+```bash
+# Build universal (arm64 + x86_64) MoltenVK and/or x64+x32 DXMT v0.72 PE DLLs:
+./upstream/moltenvk/build_moltenvk_macos.sh --arch universal --deployment-target 13.0
+./upstream/dxmt/build_dxmt_macos.sh --arch both
+
+# Native Windows Vulkan; add --dx9 for DirectX 9/9Ex through WineD3D Vulkan:
+./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" \
+  --backend moltenvk --dx9 --dylib out/moltenvk-build/libMoltenVK.dylib
+
+# DirectX 10/11 through patched DXMT v0.72 (use --arch x32 for 32-bit WoW64):
+./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" \
+  --backend dxmt-async --dxmt-dir out/dxmt-build --arch x64 --game-dir "$GAME_DIR"
+
+# Revert any bottle cleanly at any time:
+./tools/crossover/apply_crossover.sh --revert --bottle "MyBottle"
+```
+
+### 3. Native macOS Vulkan: MoltenVK (Metal 3) & Mesa KosmicKrisp (Metal 4)
+```bash
+# Drop-in MoltenVK (macOS 13+):
+VK_DRIVER_FILES="$PWD/out/moltenvk-build/HedgehogMoltenVK_icd.json" \
+MVK_CONFIG_DECOUPLED_PRESENTATION=1 \
+  ./your_vulkan_app
+
+# Drop-in Mesa KosmicKrisp (Apple Silicon macOS 26+ / Metal 4):
+./upstream/kosmickrisp/build_kosmickrisp_macos.sh
+VK_DRIVER_FILES="$PWD/out/kosmickrisp-build/HedgehogKosmicKrisp_icd.json" \
+MESA_VK_WSI_METAL_DECOUPLED=true \
+  ./your_vulkan_app
+```
+
+### 4. Standalone `libhedgehog` C11 SDK, Vulkan Latency Layer & Benchmark Suite
 ```bash
 cmake --preset release
 cmake --build --preset release
 ctest --preset release --output-on-failure
-```
 
-### 2. Run Standalone Offscreen Vulkan Benchmark
-```bash
-SDL_VIDEO_DRIVER=offscreen SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy \
-  ./build/release/bench/hedgehogwsi-bench --mode offscreen --seconds 3 --json out/offscreen.json
-```
-
-### 3. Enable the Explicit Vulkan Stall-Attribution & Pacing Layer
-```bash
+# Explicit Vulkan stall-attribution & closed-loop pacing layer:
 VK_ADD_LAYER_PATH="$PWD/build/release" \
 VK_LOADER_LAYERS_ENABLE=VK_LAYER_HEDGEHOG_macos_latency \
 HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
   ./your_vulkan_app
 ```
 
-### 4. Build & Use Drop-In Patched `libMoltenVK.dylib` + DXMT (Apple Silicon macOS & CrossOver 26+)
-```bash
-# Native arm64 or universal (arm64 + x86_64 for Rosetta 2 / CrossOver 26+)
-./upstream/moltenvk/build_moltenvk_macos.sh --arch universal --deployment-target 13.0
+---
 
-VK_DRIVER_FILES="$PWD/out/moltenvk-build/HedgehogMoltenVK_icd.json" \
-MVK_CONFIG_DECOUPLED_PRESENTATION=1 \
-  ./your_vulkan_app
-```
-For **CodeWeavers CrossOver 26+** bottles (zero edits to `/Applications/CrossOver.app`):
-```bash
-# Native Windows Vulkan; add --dx9 for DirectX 9/9Ex through WineD3D Vulkan
-./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" \
-  --backend moltenvk --dylib out/moltenvk-build/libMoltenVK.dylib
+## Repository Structure
 
-# DirectX 10/11 through patched DXMT (x64 shown; use --arch x32 for WoW64)
-./upstream/dxmt/build_dxmt_macos.sh --arch both
-./tools/crossover/apply_crossover.sh --apply --bottle "MyBottle" \
-  --backend dxmt-async --dxmt-dir out/dxmt-build --arch x64 --game-dir "$GAME_DIR"
-
-# Revert cleanly at any time:
-./tools/crossover/apply_crossover.sh --revert --bottle "MyBottle"
-```
-
-Verified compact CrossOver 26.3.0 Apple M4 matrix (1280x720, Rosetta 2, uncapped rows use stock/control -> opt-in presenter):
-
-| API / translation path | Verified result | Scope |
-| --- | --- | --- |
-| **DirectX 9/9Ex** through WineD3D Vulkan + patched MoltenVK 1.4.3 | x64 D3D9 `119.25 -> 5,063.18 FPS` (42.5x); x64 D3D9Ex `118.73 -> 4,575.68 FPS` (38.5x); x86 WoW64 `119.12 -> 5,307.46 FPS` (44.6x) | Zero extra Windows PE DLLs; `SyncInterval=1` untouched at `119.53 FPS` |
-| **DirectX 10/11** through patched DXMT v0.72 async | x64 default `lat=3` `119.94 -> 757.21 FPS` (6.31x); `lat=8` `1,794.48 FPS` (14.96x); x86 WoW64 `119.74 -> 461.91 FPS` (3.86x) | `46/46` serial checks, `6/6` resizes, mode switch passed; `SyncInterval=1` untouched at `119.28 FPS` |
-| **DirectX 10/11** through DXVK-macOS + patched MoltenVK 1.4.3 | `119.0 -> 3,380.4 FPS` | `SyncInterval=1` FIFO path remains `119.3 FPS` |
-| **DirectX 12** through patched DXMT HEAD | D3D11 + D3D12 patch coverage at upstream pin `f9bff574266e135291e00099de2268738b1f72ce` | Architecture/review series only; no live D3D12 performance number is claimed |
-
-Native Windows Vulkan in the same verified CrossOver environment jumps from `119.5 FPS` to **`5,913.7 FPS`** (`SingleQueue`) / **`7,883.0 FPS`** (`MTLEvent`). Omit `MVK_CONFIG_DECOUPLED_PRESENTATION`/`DXMT_ASYNC_PRESENT` or set them to `0` for stock synchronous behavior. See [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md), [`upstream/dxmt/README.md`](upstream/dxmt/README.md), and [`tools/crossover/README.md`](tools/crossover/README.md).
-
-### 5. Build & Use Drop-In Patched `libvulkan_kosmickrisp.dylib` (Apple Silicon macOS 26+ / Metal 4 SDK)
-```bash
-./upstream/kosmickrisp/build_kosmickrisp_macos.sh
-
-VK_DRIVER_FILES="$PWD/out/kosmickrisp-build/HedgehogKosmicKrisp_icd.json" \
-MESA_VK_WSI_METAL_DECOUPLED=true \
-  ./your_vulkan_app
-```
-Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `false` for 100% stock Mesa KosmicKrisp behavior. See [`upstream/kosmickrisp/README.md`](upstream/kosmickrisp/README.md) and [`upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md`](upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md).
+| Path | Purpose |
+| --- | --- |
+| `include/hedgehogwsi/`, `src/` | **`libhedgehog`** standalone C11 SDK (`hwsi_pacer.h`, `hwsi_presenter.h`, `hwsi_input.h`) with native Metal 3 async presenter and macOS raw-input/QoS helpers. |
+| `src/layer/` | **`VK_LAYER_HEDGEHOG_macos_latency`** explicit Vulkan layer for per-stage stall attribution (`acquire` / `submit` / `present`), closed-loop pacing, and optional `VK_AMD_anti_lag` pre-input sleep. |
+| `bench/` | **`hedgehogwsi-bench`** standalone Vulkan + SDL3 WSI benchmark and confounder sweep with JSON telemetry. |
+| `upstream/mtld3d/` | Opt-in zero-copy single-queue latest-frame presenter `git format-patch` for `athei/mtld3d` v0.19.1 (`19efe9c`, D3D8/D3D9/D3D9Ex on arm64 Wine) plus a reproducible macOS `PROD=1 bundle` build script. |
+| `upstream/dxmt/` | Audited `git format-patch` series for DXMT v0.72 (`3d8d2aa`, CrossOver 26.3 ABI) and HEAD (`f9bff57`, D3D11 + D3D12), plus a reproducible x64/x32 PE build script. |
+| `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and `arm64`/`x86_64`/`universal` build script. |
+| `upstream/kosmickrisp/` | Audited 3-commit bisectable `git format-patch` series against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=true` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
+| `upstream/sdl3/` | DCO-signed `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
+| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone Windows x64/x86 D3D9/D3D11/Vulkan benchmarks. |
+| `docs/`, `benchmarks/` | Architecture guide, benchmark methodology, upstream roadmap, standardized icon, summary infographic, vector charts, and full Apple M4 hardware reports. |
 
 ---
 
 ## Further Technical Documentation
 
-- [`tools/crossover/README.md`](tools/crossover/README.md): Non-destructive CrossOver 26+ bottle integration, DirectX 9/10/11 backend setup, DXVK-macOS setup, and verified M4 CrossOver A/B benchmarks
-- [`upstream/dxmt/README.md`](upstream/dxmt/README.md): DXMT v0.72 and HEAD asynchronous latest-completed-frame presenter patches, reproducible macOS build, and verified D3D10/11 results
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): Internal design of the decoupled presenter, JIT pacer, raw input, and Vulkan layer
-- [`docs/BENCHMARK_METHODOLOGY.md`](docs/BENCHMARK_METHODOLOGY.md): Phase 0 confounder controls and measurement protocol
-- [`docs/UPSTREAM_ROADMAP.md`](docs/UPSTREAM_ROADMAP.md): MoltenVK, Mesa KosmicKrisp, and SDL3 upstreaming plan
-- [`upstream/sdl3/README.md`](upstream/sdl3/README.md): SDL3 macOS mouse coalescing, `CGEvent` deltas, and interactive QoS patches
+- [`upstream/mtld3d/README.md`](upstream/mtld3d/README.md): `mtld3d` v0.19.1 zero-copy single-queue latest-frame presenter for D3D8/D3D9/D3D9Ex on Mach9 & CrossOver Preview arm64, build guide, and 18-case M4 benchmarks
+- [`tools/crossover/README.md`](tools/crossover/README.md): Non-destructive CrossOver 26+ bottle integration (`moltenvk`, `dxvk`, `dxmt-async`), registry overrides, and M4 CrossOver A/B results
+- [`upstream/dxmt/README.md`](upstream/dxmt/README.md): DXMT v0.72 and HEAD asynchronous latest-completed-frame presenter patches, reproducible build, and D3D10/11 verification
+- [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md): MoltenVK decoupled Metal presenter, universal build, and upstream PR details
+- [`upstream/kosmickrisp/README.md`](upstream/kosmickrisp/README.md) & [`RFC_DECOUPLED_METAL_WSI.md`](upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md): Mesa KosmicKrisp Metal 4 WSI patch series and architecture RFC
+- [`upstream/sdl3/README.md`](upstream/sdl3/README.md): SDL3 macOS mouse coalescing, `CGEvent` raw deltas, and interactive QoS patches
+- [`benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md`](benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md), [`benchmarks/third_party_games_m4_2026-12-12.md`](benchmarks/third_party_games_m4_2026-12-12.md), & [`benchmarks/apple_m4_2026-12-12.md`](benchmarks/apple_m4_2026-12-12.md): Full raw Apple M4 reports
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/BENCHMARK_METHODOLOGY.md`](docs/BENCHMARK_METHODOLOGY.md), & [`docs/UPSTREAM_ROADMAP.md`](docs/UPSTREAM_ROADMAP.md)
 
 ---
 
@@ -218,4 +327,4 @@ Omit `MESA_VK_WSI_METAL_DECOUPLED` or set it to `false` for 100% stock Mesa Kosm
 - **Organization / Web:** **[CYBERFRACTURE.COM](https://cyberfracture.com)**
 - **License:** **[MIT License](LICENSE)** (Copyright (c) 2026 Aleksandr Oreshkin / CYBERFRACTURE.COM)
 
-External upstream projects referenced under `upstream/` (MoltenVK, DXMT, Mesa / KosmicKrisp, SDL3) and third-party benchmark suites remain the property of their respective authors under their own licenses.
+External upstream projects referenced under `upstream/` (`athei/mtld3d` by Alexander Theissen under the zlib License, MoltenVK, DXMT, Mesa / KosmicKrisp, SDL3) and third-party benchmark suites remain the property of their respective authors under their own licenses.

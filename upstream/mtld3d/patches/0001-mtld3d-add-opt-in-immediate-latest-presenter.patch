@@ -1,0 +1,2057 @@
+From 542384218842181e22395fccab079cabf547f2d7 Mon Sep 17 00:00:00 2001
+From: Aleksandr Oreshkin <alex@oreshkin.org>
+Date: Fri, 18 Dec 2026 22:26:17 -0800
+Subject: [PATCH] presenter: add opt-in present.immediateLatest latest-frame
+ supersession
+
+Add an opt-in zero-copy single-queue latest-frame presenter path for
+uncapped D3D9/D3D9Ex/D3D8 immediate presents, controlled by
+present.immediateLatest (default false) in mtld3d.conf.
+
+When disabled, every presentation, pacing, and submission path is
+unchanged. When enabled, eligible immediate presents (non-copy swap
+effects, interval == 0, no sub-rect/window-override present, no
+present.maxFps cap, no present.clock pacing, and no active Metal GPU
+capture) use atomic commit-and-replace under PresentState::inner:
+
+- Pending compatible immediate packets are superseded in place before
+  the presenter thread takes them for display, reclaiming their
+  snapshot slot reader mark without advancing committed_present_seq
+  or presented_seq.
+- After CAMetalLayer::nextDrawable() returns, the presenter thread
+  performs a post-nextDrawable late-latch swap to display the freshest
+  completed snapshot ready on the queue while preserving the existing
+  single Metal command queue, upscale cache, and color/gamma pipeline.
+- Paced modes (VSync interval >= 1, present.maxFps, present.clock),
+  COPY swap effects, dirty/source/dest rect presents, GPU capture, and
+  device Reset/ResetEx barriers remain strictly unaffected.
+---
+ docs/ARCHITECTURE.md                          |  22 +
+ docs/STATUS.md                                |   5 +
+ mtld3d.conf                                   |  19 +
+ unix/shared/src/mtl.rs                        |   5 +-
+ unix/unix/src/encoder.rs                      |   7 +
+ unix/unix/src/encoder/tests.rs                |   1 +
+ unix/unix/src/metal/command.rs                | 156 ++++---
+ unix/unix/src/metal/command/tests.rs          |   1 +
+ unix/unix/src/metal/presenter.rs              | 285 +++++++++---
+ .../src/metal/presenter/clock/tests/resize.rs |   1 +
+ unix/unix/src/metal/presenter/tests.rs        | 429 +++++++++++++++++-
+ unix/unix/src/metal/submission.rs             |   2 +
+ unix/unix/src/metal/transient/tests.rs        |   1 +
+ windows/core/src/config.rs                    |  24 +
+ windows/core/src/config/tests.rs              |  36 ++
+ windows/core/src/encoder_config.rs            |   2 +
+ windows/core/src/encoder_config/tests.rs      |   1 +
+ windows/core/src/encoder_data.rs              |  15 +
+ .../core/src/encoder_packet/metadata/tests.rs |  21 +
+ windows/core/src/present.rs                   |  21 +
+ windows/core/src/present/tests.rs             |  86 +++-
+ windows/d3d9/src/device.rs                    |  16 +-
+ windows/d3d9/src/swapchain.rs                 |   3 +-
+ windows/tests/COVERAGE.md                     |  14 +-
+ windows/tests/tests/e2e/main.rs               |   1 +
+ windows/tests/tests/e2e/present_latest.rs     | 269 +++++++++++
+ 26 files changed, 1313 insertions(+), 130 deletions(-)
+ create mode 100644 windows/tests/tests/e2e/present_latest.rs
+
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 84ad24b..10414e6 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -211,6 +211,28 @@ Native code never invokes a PE destructor.
+ 
+ A native **presenter thread** (one per device, owned by `mtld3d.so`, `metal/presenter.rs`) presents what the submit thread committed. A present-bearing frame leaves a packet behind its commit: the layer, the texture to present, its sequence. The presenter takes the packets in order, acquires the drawable, encodes the present route into a command buffer of its own and commits it, so a frame's render work never waits for a drawable and present order is the packet order. The split creates one hazard, a later render overwriting the back buffer before a pending present has read it, and the submit thread resolves it before it commits: a present-bearing submit waits for every pending present to have committed, whether the newest reads the back buffer or a copy, which is the cadence the display already set, costs no copy and keeps the queue one deep except behind a barrier; a submit that must not wait, a no-present mid-frame flush or one a barrier hurried, copies the pending present's frame into a slot and retargets the packet at it; the slot array is as deep as the pipeline (`PRESENT_PIPELINE_DEPTH` in `mtld3d-shared`, which the encoder asserts against its channel and payload caps at compile time), since a barrier hurries every frame the pipeline holds and each copies once, and its textures are allocated only when a copy needs them. So a read-back waits for committed render work and the GPU, never for the display. A backlog a barrier leaves behind the presenter is shown frame by frame at the display's cadence, never skipped or hurried: the pipeline refills on the API thread's side, which keeps the presented cadence even. Barriers (`drain_submit_thread`) set the hurry through `SetPresentWaitPolicy` around their wait for the submits in flight; `Reset`, shutdown and the GPU capture additionally wait for the presenter to go idle and its last present to retire (`WaitForPresentIdle`) before the back buffer or the layer can go. `debug.presentGateFile` parks the presenter before each drawable while the named file exists, the seam the test suite holds a read-back against. A present into a fully covered or hidden window skips the drawable, since nothing of it reaches the screen; `debug.presentOccluded` acquires and presents it anyway. The check reads the flag only on that occluded branch, so a present into a visible window pays nothing for it. A present's minimum duration (vsync, a divided interval, a fullscreen mode's rate the display's rate is a whole multiple of, or `present.maxFps`) goes to `presentDrawable:afterMinimumDuration:`, which counts it from the time the previous drawable was displayed, so in a window that displays nothing (hidden, minimised, fully covered, or behind a locked screen) it has no reference and does not hold. Into such a window the presenter holds each paced present itself until one duration after the previous one into that window, kept on its attachment record as the display keeps a pace per layer (`next_unshown_release`), before it skips or acquires the drawable. A window that reads visible is held the same way once its last 16 paced presents into it while it read visible came back undisplayed (`UNDISPLAYED_PACED_LIMIT`), which each drawable's presented handler reports through a `presentedTime` of 0 and counts on the attachment record; such a present is still handed to the display, and the first one displayed ends the hold. The presenter holds on its kqueue timer (`WakeTimer`, `hold_until`), which a stop and an idle wait wake, so a stop ends the hold and an idle wait (`Reset`, teardown, the GPU capture) releases it at once. The slot counts from the previous release or from when the frame was ready (the submit thread built its packet, before it waited for the previous present), whichever is later: macOS coalesces the timers of a process it runs in the background, so a hold can end a hundred milliseconds late, and the frames ready meanwhile then go at once on the schedule they missed, while a game slower than the pace goes at its own rate with no burst. With the frame-latency bound below, that paces the game as the display would.
+ 
++With `present.immediateLatest` enabled (off by default), uncapped `IMMEDIATE`
++presents (`present.maxFps` and `present.clock` off, both device and swap-chain
++intervals `IMMEDIATE`, outside no-present flushes and active GPU capture
++brackets) avoid waiting on the presenter or copying intermediate frames while
++reusing the existing single `MTLCommandQueue` and `mtld3d-present` thread with
++no extra queue, thread or steady-state copy ring. When presentation is not
++hurried, stopped or draining, the submit thread takes the presenter's inner
++lock, commits the frame's render command buffer while holding it, and either
++enqueues the packet when the pending queue is empty or replaces a compatible
++unpaced latest-mode tail packet in place (clearing any snapshot-slot reader
++reference and dropping the superseded retains outside the lock) without
++advancing the committed or presented sequence counters. On the presenter
++thread, `present_frame` retains the `CAMetalLayer` before unlocking for the
++gate, occlusion check and `nextDrawable`, drops pre-drawable packets only while
++the front sequence still matches, and re-locks after `nextDrawable` to
++late-latch the current front packet's sequence, source texture and size before
++encoding and committing the present command buffer (discarding the drawable and
++returning to drain the autorelease pool if the queue emptied, stopped or
++switched layer). `FrameSignal` (`present.maxFrameLatency`), hurried barriers,
++`Reset` and teardown drains, GPU capture brackets, and every paced path (vsync,
++divided intervals, `present.maxFps` and `present.clock`) stay unchanged.
++
+ A window under `present.clock` is paced by a clock on the unix side instead (`metal/presenter/clock.rs`). The PE side resolves the key against the interval (`clock_rate_for`: the rate for `DEFAULT` and `ONE`, the rate over N for `TWO` to `FOUR`, none for `IMMEDIATE`) and sends that one rate with the layer's pacing, without `present.maxFps` or the mode rate; the attachment record keeps it beside the precise rate of the display under the window (`PresentClock`), which the main thread reads from the display's `CGDisplayMode`. A frame takes the first tick of the window's schedule at or after it was ready, never one at or before the previous frame's, counted from the schedule's start in `f64` seconds so a 59.94 Hz clock does not drift (`next_clock_tick`); a new rate restarts the schedule. The presenter writes the frame's present pass (scale, gamma, HDR; the cursor is a layer of its own) into a slot of the window's ring of textures of the drawable's size and format, kept on its attachment record, commits it, hands the frame to the show thread, holds to the tick on its kqueue timer and then resolves the frame's mark, so the frame-latency wait returns `Present` on the clock. Every clocked frame ends that way, with a pass or without one (occluded window, no layer, no bounds, no refresh for it, no slot or buffer), and counts once towards the window's reconciliation. The presenter never waits for a drawable or a slot there, and makes no `CAMetalLayer` setter call: it measures the drawable size the layer asks for, and the show thread sizes the drawable to the frame's slot before its `nextDrawable`, since `setDrawableSize:` with a new size waits while another thread is inside `nextDrawable` on the layer. With no slot free, the window's oldest frame the show thread has not taken gives way. A slot is held from the claim until the copy out of it is committed, not until the copy completes or the display lets go of the drawable: the next pass into the slot is committed after the copy on the same queue, and the slot texture is an ordinary tracked texture (`newTextureWithDescriptor:`, no heap), so the GPU runs that write after the copy's read, and a texture a resize replaces stays retained by the copy's command buffer. Every device presenting into the window has a ring of its own on the attachment, keyed by its clock state, so every pass into a ring and every copy out of it is committed on that device's queue; a device's rings go when its presenter stops or the window leaves the clock. A copy completes behind the next frame's draws, so a slot held to its copy's completion would cost a frame whenever a crossing's backlog fills the ring. The ring has 3 slots (`macdrv/attachment/clock_ring.rs`): the one the presenter writes, the one the show thread holds while it waits for a drawable, and one for a frame queued behind it. A full ring costs a frame, never the pace: the oldest frame not yet taken gives way or the new one is dropped, and either is held to its tick. That is the only place a frame is dropped for being behind, so the ring bounds the latency a backlog adds: the show thread holds one frame and at most two wait behind it, the newest ones, since an older one gives way at each claim; a deeper ring would let a backlog grow by a refresh per slot. Slot textures are made with no lock held. The show thread (one per presenter, started with its first clocked frame) takes the frames in order. It drops a frame into an occluded window without asking for a drawable, as the direct path skips one, and otherwise shows every frame it takes, however late, after `nextDrawable` on the frame's own layer; it copies the slot onto the drawable with a render pass (drawables are framebuffer-only) and commits at once with `presentDrawable:atTime:` at the tick plus 4 ms, at most one clock period, so the refresh a frame lands on follows from its tick; a commit near the tick makes the display's intervals uneven. The commit frees the slot. A frame the show thread takes late is shown a refresh late, and the frames behind it with it, until a full ring drops one or the clock's drift against the display takes the backlog back. Measured on a 120 Hz panel, a clock below the display's rate shows a frame 4 to 6 ms after its tick and drains a backlog by itself, 1 ms/s at a clock 1000 ppm below. A clock at or above the display's rate (120, 144 or 240 Hz on 120 Hz) has no spare refresh, so after a display hiccup it stays up to about 3.5 refreshes behind its ticks. After a stall of the display the frames the show thread had committed or held are shown stale, then the ring's, which are the newest, at their own latency. A clock faster than the display shows one frame per refresh, tracked on tick times (`takes_refresh`) and decided on the presenter before the frame claims a slot, so a frame the display has no refresh for costs no pass and no slot, and every tick reaches the rule; on the show thread it would see only the frames a full ring left and pair adjacent ticks. An idle wait ends a clocked hold at once, as it ends any hold, and returns only after the frame's mark resolved; it then drops the frames the show thread has not taken and waits until it shows none and every copy it committed has completed. A window that leaves the clock (a `Reset` to `IMMEDIATE`, or the key turned off) does the same for its own frames, frees its ring and waits until the show time of its last clocked frame has passed, before it presents into its drawables directly. One command queue orders the pass before its copy. With `RUST_LOG=mtld3d::unix::present=trace` the presenter logs one `clock:` line per frame at its tick, `released` when its pass committed and the reason (`drop-rate`, `drop-full`, `drop-occluded`, ...) when it did not, and the show thread one with the frame's outcome there and, when shown, its `nextDrawable` wait (`wait_us`) and its commit lead (`lead_us`).
+ 
+ **The frame-latency bound.** At the end of `Present(k)`, once the frame is admitted, the API thread makes sure frame `k - L` has finished, `L` being the device's maximum frame latency: what an extended device's `SetMaximumFrameLatency` set (1 to 30), 3 until then and on a plain device, and `present.maxFrameLatency` in place of either when it names a number (`mtld3d_core::frame_latency`). So at most `L` presented frames are outstanding, however deep the native pipeline is. A frame is named by the sequence of its present-bearing submission, and it finishes when its draw command buffer has ended (the draw counter, exact as "Retirement counters are exact" says, so its mid-frame flushes are covered) and, when its present waits for the display, once that present was shown or discarded. A present is paced when the attachment carries a minimum present duration (vsync, a divided interval, a fullscreen mode's rate or `present.maxFps`): into a shown window it waits for the display, into a hidden or covered one for the presenter's hold described above, and into a visible window that displays nothing for that hold and then the display. A window under `present.clock` is paced at the clock's period, and its present finishes at its tick, before the display shows it; the draw counter still has to reach the frame. An `IMMEDIATE` present without a frame cap counts GPU completion alone. The submit thread notes every submission on the device's `FrameSignal` (`metal/frame_signal.rs`) before its draw buffer commits, and a paced present gets a mark that its packet carries and that the presenter moves into the drawable's presented handler; dropping the mark resolves it, so a packet the presenter drops and a handler Metal releases without calling both end it. The signal publishes into a PE-owned counter the sequence below which nothing paced is outstanding, so the API thread decides from two atomic loads, and a CPU-bound game, whose frame `k - L` finished long before, never crosses. Otherwise `Present` crosses with `EncoderControl::AwaitFrame`, which the native side serves on the calling thread rather than the encoder's, waiting on the signal's condition variable. Every event that can end the wait wakes it: a draw buffer's completion handler, a submission that failed on the CPU, a paced present resolving, a `Reset`, which releases the paced presents once it has drained presentation, a present the presenter drops because no drawable came, which releases every paced present still owed (the compositor is not handing this layer drawables, so the committed ones may not be shown for as long), a present it drops because the window is covered, which releases the paced presents at or below it (the ones committed while the window was shown) and leaves the ones behind it to their holds, an encoder failure or a rejected frame, which end the signal, and teardown (the presenter's stop and the encoder's destruction), which ends it too and stops every later write into the PE counter. Once the frame's GPU work has finished, the wait for its paced present lasts at most the layer's drawable timeout of one second (`PACED_PRESENT_CAP`), or three of the display's minimum present durations when that is longer (a `present.maxFps` of a few hertz), logged once when it fires; the presents it gave up on are released, so the next `Present` does not wait for them again. The wait holds the API lock, as the `Present` backpressure does; it never runs inside a barrier, and no thread the frame depends on takes the API lock, so it adds no cycle. A parked presenter (`debug.presentGateFile`) keeps a paced frame unfinished, and with it the `Present` that waits for that frame.
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index 372bc78..3f621d3 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -125,6 +125,11 @@ divergences from D3D9 it keeps on purpose. The tested games are in
+   refresh when the display's rate is N times that rate, N of 2 or more,
+   within 1 Hz per refresh; on any other display it follows the display's
+   rate. `present.maxFps` lowers any of them.
++- `present.immediateLatest`, off by default, lets uncapped `IMMEDIATE`
++  presents (`present.maxFps` and `present.clock` off) supersede an unpresented
++  pending frame in place and late-latch the newest frame after `nextDrawable`
++  without waiting on the display or copying intermediate frames; paced modes,
++  barriers and GPU captures keep the ordinary path.
+ - `present.clock`, off by default, for a game that counts presents as its
+   clock: a vsync present (`DEFAULT` or `ONE`) is held to a clock at the
+   configured rate, `TWO` to `FOUR` to every second to fourth tick, whatever
+diff --git a/mtld3d.conf b/mtld3d.conf
+index 2032a68..22b6680 100644
+--- a/mtld3d.conf
++++ b/mtld3d.conf
+@@ -537,6 +537,25 @@
+ 
+ # present.maxFrameLatency = auto
+ 
++# Present only the latest completed frame under D3DPRESENT_INTERVAL_IMMEDIATE.
++#
++# By default, an uncapped game running with vsync off (`IMMEDIATE`) still
++# waits for each queued present to acquire a drawable in turn. With this
++# enabled, when a newer immediate frame finishes before an older unshown
++# present has acquired its drawable, the newer frame replaces the older one
++# so the display always shows the latest completed image without queueing
++# stale frames ahead of it.
++#
++# Applies only when the device and presenting swap chain both use
++# `D3DPRESENT_INTERVAL_IMMEDIATE`, and neither `present.maxFps` nor
++# `present.clock` is set. Has no effect under vsync, a frame-rate cap, a
++# present clock, or a GPU capture.
++#
++# Default: false
++# Supported values: true, false
++
++# present.immediateLatest = false
++
+ 
+ ##############
+ # Rendering  #
+diff --git a/unix/shared/src/mtl.rs b/unix/shared/src/mtl.rs
+index 5648f14..27cbe7d 100644
+--- a/unix/shared/src/mtl.rs
++++ b/unix/shared/src/mtl.rs
+@@ -1065,11 +1065,14 @@ bitflags::bitflags! {
+     /// pending present's frame into a slot. `SLOT_WAITED`: every slot was
+     /// held by a present not yet committed, so the copy first waited for the
+     /// oldest one, which is a wait on the display; the PE side counts both,
+-    /// the second being the tripwire for the ring's size.
++    /// the second being the tripwire for the ring's size. `SUPERSEDED`: an
++    /// unshown immediate present was replaced in place by a newer one.
+     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+     pub struct SnapshotFlags: u32 {
+         const TAKEN = 1 << 0;
+         const SLOT_WAITED = 1 << 1;
++        /// An unshown immediate present was replaced in place by a newer frame.
++        const SUPERSEDED = 1 << 2;
+     }
+ }
+ 
+diff --git a/unix/unix/src/encoder.rs b/unix/unix/src/encoder.rs
+index 6a778b9..6da7dfa 100644
+--- a/unix/unix/src/encoder.rs
++++ b/unix/unix/src/encoder.rs
+@@ -10385,6 +10385,12 @@ fn finalize_submit(
+     payload.descriptors = descriptors;
+     payload.trailing_blits = trailing_blits;
+ 
++    let capture_marks = FrameDataFlags::GPU_CAPTURE_START | FrameDataFlags::GPU_CAPTURE_STOP;
++    let immediate_latest = !no_present
++        && !enc.flags.contains(FrameEncoderFlags::GPU_CAPTURING)
++        && !frame.flags().intersects(capture_marks)
++        && frame.flags().contains(FrameDataFlags::IMMEDIATE_LATEST);
++
+     let params = SubmitDescription {
+         upload_pass_count,
+         present_layer: if no_present {
+@@ -10410,6 +10416,7 @@ fn finalize_submit(
+         upload_retirement: unsafe { RetirementCounter::from_address(enc.upload_coherent_seq_ptr) },
+         // SAFETY: failure publication completes before the device frees its sink.
+         failed_submission: unsafe { RetirementCounter::from_address(enc.failed_seq_ptr) },
++        immediate_latest,
+     };
+ 
+     // Retention bookkeeping is keyed by `submit_seq` and only needs the
+diff --git a/unix/unix/src/encoder/tests.rs b/unix/unix/src/encoder/tests.rs
+index 0306250..8570bbe 100644
+--- a/unix/unix/src/encoder/tests.rs
++++ b/unix/unix/src/encoder/tests.rs
+@@ -786,6 +786,7 @@ fn a_failed_submission_ends_the_frame_latency_wait() {
+         draw_retirement: unsafe { RetirementCounter::from_address(Arc::as_ptr(&draw) as u64) },
+         upload_retirement: RetirementCounter::NONE,
+         failed_submission: RetirementCounter::NONE,
++        immediate_latest: false,
+     };
+     let (_payload, outcome) = super::execute_submit(
+         Some(&record),
+diff --git a/unix/unix/src/metal/command.rs b/unix/unix/src/metal/command.rs
+index 367f2a2..931368d 100644
+--- a/unix/unix/src/metal/command.rs
++++ b/unix/unix/src/metal/command.rs
+@@ -739,67 +739,117 @@ fn encode_frame(
+             None
+         }
+     };
+-    // Everything is encoded and nothing has committed: settle what the
+-    // pending present reads before this frame's render work can overwrite it.
+-    super::presenter::resolve_present_conflict(record.present(), &queue, outcome, packet.is_some());
+-
+-    super::upscale::retire_evicted(&cmd_buf, record.upscale());
+-
+-    // The frame-latency signal learns of the submission before its draw
+-    // buffer commits, so a draw counter that reaches this sequence finds it
+-    // noted; a present that will wait for the display carries the mark that
+-    // holds the frame unfinished until it is shown.
+-    let pacing = packet.as_ref().and_then(|_| {
+-        super::presenter::pacing(
+-            attachment::find(
+-                usize::try_from(params.present_view.raw())
+-                    .expect("a 64-bit host addresses every view pointer"),
+-            )
+-            .as_deref(),
++    let latest_eligible = params.immediate_latest
++        && packet.is_some()
++        && attachment::find(
++            usize::try_from(params.present_view.raw())
++                .expect("a 64-bit host addresses every view pointer"),
+         )
+-    });
+-    let mark = record
+-        .present()
+-        .frame_signal()
+-        .note_submission(params.submit_seq, pacing);
+-    if let Some(packet) = packet.as_mut() {
+-        packet.set_mark(mark);
+-    }
+-
+-    // Spans the frame buffer's handler install and both commits.
+-    let commit = NanosSetTimer::start(&raw mut outcome.timings.commit_ns);
+-    install_frame_handler(&cmd_buf, record, params);
++        .as_deref()
++        .is_some_and(|att| {
++            let unpacked = super::layer::unpack_pacing(att.pacing_bits());
++            super::presenter::pacing(Some(att)).is_none()
++                && !unpacked.vsync_requested
++                && unpacked.max_fps == 0
++        });
+ 
+-    // The upload buffer goes first on the queue, so the render work that
+-    // samples its uploads runs after them; both register for the retirement
+-    // waits at their commit, never before, so a submission that fails midway
+-    // leaves nothing registered that never commits.
+-    if let Some(upload_cb) = upload_cb {
+-        mtld3d_shared::crumb!("submit:upcommit");
++    let commit_buffers = || {
++        // The upload buffer goes first on the queue, so the render work that
++        // samples its uploads runs after them; both register for the
++        // retirement waits at their commit, never before, so a submission that
++        // fails midway leaves nothing registered that never commits.
++        if let Some(upload_cb) = upload_cb {
++            mtld3d_shared::crumb!("submit:upcommit");
++            commit_registered(
++                record.pending(),
++                &upload_cb,
++                params.upload_retirement.address(),
++                params.submit_seq,
++            );
++        } else {
++            publish_idle_upload(
++                record.pending(),
++                params.upload_retirement.address(),
++                params.submit_seq,
++            );
++        }
++        mtld3d_shared::crumb!("submit:commit");
+         commit_registered(
+             record.pending(),
+-            &upload_cb,
+-            params.upload_retirement.address(),
++            &cmd_buf,
++            params.draw_retirement.address(),
+             params.submit_seq,
+         );
++    };
++
++    if latest_eligible {
++        super::upscale::retire_evicted(&cmd_buf, record.upscale());
++        // Unpaced latest-eligible submits carry no `PacedMark`; note the
++        // submission outside `Inner` before the atomic commit-and-replace.
++        let mark = record
++            .present()
++            .frame_signal()
++            .note_submission(params.submit_seq, None);
++        if let Some(packet) = packet.as_mut() {
++            packet.set_latest(true);
++            packet.set_mark(mark);
++        }
++        // Spans the frame buffer's handler install and both commits.
++        let mut handler_ns: u64 = 0;
++        {
++            let _handler = NanosSetTimer::start(&raw mut handler_ns);
++            install_frame_handler(&cmd_buf, record, params);
++        }
++        let mut commit_ns: u64 = 0;
++        super::presenter::commit_or_resolve_latest(
++            record.present(),
++            &queue,
++            outcome,
++            packet,
++            true,
++            || {
++                let _commit = NanosSetTimer::start(&raw mut commit_ns);
++                commit_buffers();
++            },
++        );
++        outcome.timings.commit_ns = handler_ns.saturating_add(commit_ns);
+     } else {
+-        publish_idle_upload(
+-            record.pending(),
+-            params.upload_retirement.address(),
+-            params.submit_seq,
++        // Everything is encoded and nothing has committed: settle what the
++        // pending present reads against this frame's writes, then commit
++        // upload before draw and hand the packet to the presenter.
++        super::presenter::resolve_present_conflict(
++            record.present(),
++            &queue,
++            outcome,
++            packet.is_some(),
+         );
+-    }
+-    mtld3d_shared::crumb!("submit:commit");
+-    commit_registered(
+-        record.pending(),
+-        &cmd_buf,
+-        params.draw_retirement.address(),
+-        params.submit_seq,
+-    );
+-    drop(commit);
+-    if let Some(packet) = packet {
+-        mtld3d_shared::crumb!("submit:push", params.submit_seq);
+-        outcome.drawable_wait_ns = super::presenter::push(record.present(), packet);
++        super::upscale::retire_evicted(&cmd_buf, record.upscale());
++        // The frame-latency signal learns of the submission before its draw
++        // buffer commits, so a draw counter that reaches this sequence finds it
++        // noted; a present that will wait for the display carries the mark that
++        // holds the frame unfinished until it is shown.
++        let pacing = packet.as_ref().and_then(|_| {
++            let view = usize::try_from(params.present_view.raw())
++                .expect("a 64-bit host addresses every view pointer");
++            super::presenter::pacing(attachment::find(view).as_deref())
++        });
++        let mark = record
++            .present()
++            .frame_signal()
++            .note_submission(params.submit_seq, pacing);
++        if let Some(packet) = packet.as_mut() {
++            packet.set_mark(mark);
++        }
++        {
++            // Spans the frame buffer's handler install and both commits.
++            let _commit = NanosSetTimer::start(&raw mut outcome.timings.commit_ns);
++            install_frame_handler(&cmd_buf, record, params);
++            commit_buffers();
++        }
++        if let Some(packet) = packet {
++            mtld3d_shared::crumb!("submit:push", params.submit_seq);
++            outcome.drawable_wait_ns = super::presenter::push(record.present(), packet);
++        }
+     }
+     mtld3d_shared::crumb!("submit:done");
+     true
+diff --git a/unix/unix/src/metal/command/tests.rs b/unix/unix/src/metal/command/tests.rs
+index ffd919a..1b8c6b0 100644
+--- a/unix/unix/src/metal/command/tests.rs
++++ b/unix/unix/src/metal/command/tests.rs
+@@ -930,6 +930,7 @@ fn test_submit_params(
+         present_texture: MetalHandle::NULL,
+         present_view: MetalHandle::NULL,
+         submit_seq: 2,
++        immediate_latest: false,
+         // SAFETY: each test drains its callbacks before these counters leave scope.
+         draw_retirement: unsafe { RetirementCounter::from_address(atomic_address(coherent)) },
+         // SAFETY: each test drains its callbacks before these counters leave scope.
+diff --git a/unix/unix/src/metal/presenter.rs b/unix/unix/src/metal/presenter.rs
+index f12aecc..1804269 100644
+--- a/unix/unix/src/metal/presenter.rs
++++ b/unix/unix/src/metal/presenter.rs
+@@ -209,6 +209,8 @@ pub struct PresentPacket {
+     /// meanwhile keep the schedule an unshown window's pace set
+     /// ([`attachment::next_unshown_release`]).
+     ready_at: Instant,
++    /// Whether this packet may supersede, or be superseded by, a compatible latest-frame packet.
++    latest: bool,
+ }
+ 
+ impl PresentPacket {
+@@ -239,9 +241,15 @@ impl PresentPacket {
+             view,
+             mark: None,
+             ready_at: Instant::now(),
++            latest: false,
+         }
+     }
+ 
++    /// Mark whether this packet participates in latest-frame supersession.
++    pub const fn set_latest(&mut self, latest: bool) {
++        self.latest = latest;
++    }
++
+     /// Give the packet the frame-latency mark of its paced present.
+     pub fn set_mark(&mut self, mark: Option<PacedMark>) {
+         self.mark = mark;
+@@ -728,6 +736,108 @@ pub fn resolve_present_conflict(
+     }
+ }
+ 
++/// Commit render work and queue `packet`, superseding a compatible latest tail when eligible.
++///
++/// When `latest_eligible` is set, `packet` is unpaced and eligible, and the
++/// queue is neither hurried, draining, nor stopping with either an empty
++/// queue or a compatible latest tail, `commit` runs under the presenter's
++/// lock before pushing or replacing the tail in place so the presenter's
++/// late-latched present always commits behind this frame's render work on
++/// the same queue. Every other submission falls back to
++/// [`resolve_present_conflict`], `commit`, and [`push`] unchanged.
++pub fn commit_or_resolve_latest(
++    state: &PresentState,
++    queue: &ProtocolObject<dyn MTLCommandQueue>,
++    outcome: &mut super::submission::SubmissionOutcome,
++    packet: Option<PresentPacket>,
++    latest_eligible: bool,
++    commit: impl FnOnce(),
++) {
++    let (packet, commit) = match packet {
++        Some(packet) if latest_eligible => {
++            let Err((packet, commit)) = try_commit_latest(state, outcome, packet, commit) else {
++                return;
++            };
++            (Some(packet), commit)
++        }
++        packet => (packet, commit),
++    };
++    resolve_present_conflict(state, queue, outcome, packet.is_some());
++    commit();
++    if let Some(packet) = packet {
++        mtld3d_shared::crumb!("submit:push", packet.seq);
++        outcome.drawable_wait_ns = push(state, packet);
++    }
++}
++
++/// Whether `tail` can be replaced in place by latest-frame `packet`.
++const fn is_compatible_latest_tail(tail: &PresentPacket, packet: &PresentPacket) -> bool {
++    tail.latest
++        && tail.mark.is_none()
++        && tail.view == packet.view
++        && tail.layer.raw() == packet.layer.raw()
++}
++
++/// Try to atomically commit and queue or supersede a latest-frame packet under `Inner`.
++///
++/// Returns `Ok(())` when the fast path committed and took ownership of
++/// `packet`, or `Err((packet, commit))` untouched when the submission must
++/// fall back to [`resolve_present_conflict`].
++fn try_commit_latest<F: FnOnce()>(
++    state: &PresentState,
++    outcome: &mut super::submission::SubmissionOutcome,
++    packet: PresentPacket,
++    commit: F,
++) -> Result<(), (PresentPacket, F)> {
++    if !packet.latest || packet.mark.is_some() {
++        return Err((packet, commit));
++    }
++    let mut inner = state.lock();
++    if inner
++        .flags
++        .intersects(PresenterFlags::HURRY | PresenterFlags::STOP | PresenterFlags::DRAIN)
++    {
++        return Err((packet, commit));
++    }
++    let compatible = inner
++        .pending
++        .back()
++        .is_none_or(|tail| is_compatible_latest_tail(tail, &packet));
++    if !compatible {
++        return Err((packet, commit));
++    }
++    let new_seq = packet.seq;
++    // Commit while still holding `Inner` so this frame's render buffers enter
++    // the queue before any present buffer the presenter can encode for it.
++    // `commit` locks only `PendingCmdBufs`, strictly below `Inner`.
++    commit();
++    let superseded = if let Some(tail) = inner.pending.back_mut() {
++        let old = core::mem::replace(tail, packet);
++        if let Some(slot_index) = old.slot
++            && let Some(slot) = inner.slots[slot_index].as_mut()
++            && slot.reader == old.seq
++        {
++            slot.reader = 0;
++        }
++        Some(old)
++    } else {
++        inner.pending.push_back(packet);
++        None
++    };
++    outcome.drawable_wait_ns = core::mem::take(&mut inner.unreported_drawable_wait_ns);
++    drop(inner);
++    if let Some(old) = &superseded {
++        outcome.snapshot_flags.insert(SnapshotFlags::SUPERSEDED);
++        mtld3d_shared::crumb!("submit:supersede", old.seq, new_seq);
++    } else {
++        mtld3d_shared::crumb!("submit:push", new_seq);
++    }
++    state.presenter_cv.notify_one();
++    state.submit_cv.notify_all();
++    drop(superseded);
++    Ok(())
++}
++
+ /// Copy the pending present's source into slot `index` and retarget the packet.
+ ///
+ /// The copy rides a command buffer of its own, committed here, ahead of the
+@@ -845,16 +955,20 @@ fn drop_packet(inner: &mut Inner, packet: PresentPacket) {
+     drop(packet);
+ }
+ 
+-/// Drop the front packet, which the caller peeked as `seq`.
+-fn drop_front(state: &PresentState, seq: u64) {
+-    {
+-        let mut inner = state.lock();
+-        if let Some(packet) = inner.pending.pop_front() {
+-            debug_assert_eq!(packet.seq, seq, "only the presenter pops");
+-            drop_packet(&mut inner, packet);
+-        }
+-    }
++/// Drop the front packet if it is still `seq`; answers whether it was dropped.
++///
++/// A latest-frame submit may replace the front packet in place while the
++/// presenter runs unlocked; if `seq` was already superseded, the replacement
++/// stays queued for the next iteration and nothing advances for `seq`.
++fn drop_front(state: &PresentState, seq: u64) -> bool {
++    let mut inner = state.lock();
++    let Some(packet) = pop_front(&mut inner, seq, false) else {
++        return false;
++    };
++    drop(inner);
+     state.submit_cv.notify_all();
++    drop(packet);
++    true
+ }
+ 
+ /// Drop the front packet because no drawable came, and release the rest.
+@@ -862,10 +976,11 @@ fn drop_front(state: &PresentState, seq: u64) {
+ /// A drawable that did not come means the drawables already committed may
+ /// not be shown either until that ends, so every paced present still owed is
+ /// resolved with this one: a `Present` waiting on one of them goes on, as the
+-/// frames do.
++/// frames do. Does nothing if `seq` was already superseded.
+ fn drop_unshown(state: &PresentState, seq: u64) {
+-    drop_front(state, seq);
+-    state.frame_signal.release_paced();
++    if drop_front(state, seq) {
++        state.frame_signal.release_paced();
++    }
+ }
+ 
+ /// Drop the front packet because its window is occluded, and release the presents before it.
+@@ -874,10 +989,11 @@ fn drop_unshown(state: &PresentState, seq: u64) {
+ /// until it is again, so the paced presents at or below `seq` are resolved.
+ /// The ones behind it stay owed: each is held to its window's pace when the
+ /// presenter reaches it, which is what keeps the frame-latency bound pacing
+-/// the game.
++/// the game. Does nothing if `seq` was already superseded.
+ fn drop_occluded(state: &PresentState, seq: u64) {
+-    drop_front(state, seq);
+-    state.frame_signal.release_paced_through(seq);
++    if drop_front(state, seq) {
++        state.frame_signal.release_paced_through(seq);
++    }
+ }
+ 
+ /// Park the presenter until `at`; `false` when the queue stopped meanwhile.
+@@ -917,7 +1033,7 @@ fn presenter_main(record: &Arc<DeviceRecord>, queue: MetalHandle<MTLCommandQueue
+ /// `false` once the state is stopped and every packet dropped.
+ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLCommandQueue>) -> bool {
+     let state = record.present();
+-    let (seq, layer, source_size, ready_at, view, gate) = {
++    let (seq, peeked_layer, retained_layer, source_size, ready_at, view, gate) = {
+         let inner = state.lock();
+         let mut inner = state
+             .presenter_cv
+@@ -940,9 +1056,13 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+             return false;
+         }
+         let packet = inner.pending.front().expect("the wait ended on a packet");
++        // Retain the layer before unlocking `Inner` so an in-place supersession
++        // cannot drop the handle out from under this iteration.
++        let retained_layer = IntoRetainedLayer::into_retained(packet.layer);
+         (
+             packet.seq,
+             packet.layer,
++            retained_layer,
+             packet.source_size,
+             packet.ready_at,
+             packet.view,
+@@ -951,9 +1071,13 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+     };
+     if let Some(gate) = gate {
+         while gate.exists() {
+-            if state.lock().flags.contains(PresenterFlags::STOP) {
++            let flags = state.lock().flags;
++            if flags.contains(PresenterFlags::STOP) {
+                 return true;
+             }
++            if flags.contains(PresenterFlags::DRAIN) {
++                break;
++            }
+             thread::sleep(GATE_POLL);
+         }
+     }
+@@ -990,7 +1114,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+         // reaches the screen. The render work committed already; the frame
+         // is simply not shown. `debug.presentOccluded` presents anyway, so
+         // the test suite, whose windows stay hidden, runs this path.
+-        mtld3d_shared::crumb!("present:occluded-skip", layer.raw());
++        mtld3d_shared::crumb!("present:occluded-skip", peeked_layer.raw());
+         // The skipped present still counts towards the reconciliation that
+         // re-reads the view's window: Wine may have moved the view out of
+         // the occluded window into a shown one. No lock is held here.
+@@ -998,10 +1122,11 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+         drop_occluded(state, seq);
+         return true;
+     }
+-    let Some((layer, _)) = retain_and_size(layer, attachment.as_ref(), source_size) else {
++    let Some(layer) = retained_layer else {
+         drop_front(state, seq);
+         return true;
+     };
++    size_layer(&layer, attachment.as_ref(), source_size);
+     mtld3d_shared::crumb!("present:nextdraw", seq);
+     let mut drawable_wait_ns: u64 = 0;
+     let drawable = {
+@@ -1022,8 +1147,19 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+     };
+ 
+     let mut inner = state.lock();
+-    let Ok((source, cb)) = present_inputs(&inner, queue, seq) else {
+-        pop_and_drop(&mut inner, state);
++    let Some(latched_seq) = late_latch_front(&inner, peeked_layer) else {
++        drop(inner);
++        drop(drawable);
++        return true;
++    };
++    let Ok((source, cb)) = present_inputs(&inner, queue, latched_seq) else {
++        let packet = pop_front(&mut inner, latched_seq, false);
++        drop(inner);
++        if packet.is_some() {
++            state.submit_cv.notify_all();
++            drop(packet);
++        }
++        drop(drawable);
+         return true;
+     };
+     let paced = command::encode_present(
+@@ -1033,7 +1169,7 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+             record,
+             attachment: attachment.as_ref(),
+             source: &source,
+-            seq,
++            seq: latched_seq,
+             drawable_wait_ns,
+         },
+     );
+@@ -1049,8 +1185,8 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+         resolve_when_presented(&drawable, mark, attachment);
+     }
+     super::upscale::retire_evicted(&cb, record.upscale());
+-    commit_present(record, &cb, seq);
+-    let packet = pop_front(&mut inner, seq, true);
++    commit_present(record, &cb, latched_seq);
++    let packet = pop_front(&mut inner, latched_seq, true);
+     inner.note_drawable_wait(drawable_wait_ns);
+     drop(inner);
+     state.submit_cv.notify_all();
+@@ -1058,6 +1194,22 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+     true
+ }
+ 
++/// Late-latch the front packet after `nextDrawable` returned a drawable for `acquired_layer`.
++///
++/// Returns `None` when the presenter is stopping, the queue is empty, or the
++/// front packet now targets another layer; the caller must release `Inner`
++/// and drop the drawable so the outer autorelease pool returns it.
++fn late_latch_front(inner: &Inner, acquired_layer: MetalHandle<CAMetalLayerKind>) -> Option<u64> {
++    if inner.flags.contains(PresenterFlags::STOP) {
++        return None;
++    }
++    let front = inner.pending.front()?;
++    if front.layer.raw() != acquired_layer.raw() {
++        return None;
++    }
++    Some(front.seq)
++}
++
+ /// Dump the recent crumb ring on each edge of one thread's stall condition, kept in `edge`.
+ ///
+ /// An intermittent present stall then self-documents in the log with no
+@@ -1071,47 +1223,55 @@ fn note_stall_edge(edge: &AtomicBool, stalled: bool) {
+     }
+ }
+ 
+-/// Retain a present's layer and size its drawable for the screen under `attachment`'s window.
++/// Read the drawable size `layer` asks for under `attachment`'s screen, without writing it.
+ ///
+-/// `None` when the layer cannot be retained. The sizes are `None` when the
+-/// layer has no bounds to size the drawable from. For a direct present,
+-/// whose `nextDrawable` follows on this thread.
+-fn retain_and_size(
+-    layer: MetalHandle<CAMetalLayerKind>,
++/// `None` when the layer has no bounds to size the drawable from. A cap at
++/// the panel is logged when it starts or ends.
++fn measure_layer(
++    layer: &CAMetalLayer,
+     attachment: Option<&Arc<attachment::Attachment>>,
+     source_size: (u32, u32),
+-) -> Option<(Retained<CAMetalLayer>, Option<DrawableSizes>)> {
++) -> Option<DrawableSizes> {
++    let screen = attachment.map_or(ScreenPixels::UNKNOWN, |att| att.screen_pixels());
++    let sizes = super::layer::drawable_sizes(layer, &screen, Some(source_size));
++    if let (Some(att), Some(sizes)) = (attachment, sizes.as_ref()) {
++        log_drawable_cap(att, sizes, &screen);
++    }
++    sizes
++}
++
++/// Size `layer`'s drawable for the screen under `attachment`'s window.
++///
++/// For a direct present, whose `nextDrawable` follows on this thread.
++fn size_layer(
++    layer: &CAMetalLayer,
++    attachment: Option<&Arc<attachment::Attachment>>,
++    source_size: (u32, u32),
++) {
+     // Re-point the drawable at the layer's backing store before acquiring
+     // one. A window resize changes the layer under us and `drawableSize`
+     // does not follow on its own, so without this the frames between the
+     // resize and the guest's own reaction would be composited at the old
+     // size, which means rescaled. In a scaled display mode it is capped at
+     // the panel's pixels, once the main thread has published them.
+-    let (layer, sizes) = retain_and_measure(layer, attachment, source_size)?;
+-    if let Some(sizes) = sizes.as_ref() {
+-        super::layer::apply_drawable_size(&layer, sizes.drawable);
++    if let Some(sizes) = measure_layer(layer, attachment, source_size) {
++        super::layer::apply_drawable_size(layer, sizes.drawable);
+     }
+-    Some((layer, sizes))
+ }
+ 
+ /// Retain a present's layer and read the drawable size it asks for, without writing it.
+ ///
+-/// As [`retain_and_size`], with getters only: a clocked present's drawable
+-/// is sized by the show thread before its own `nextDrawable`
+-/// (`clock::show`), since `setDrawableSize:` with a new size waits while
+-/// that thread is inside `nextDrawable` on the layer. A cap at the panel is
+-/// logged when it starts or ends.
++/// As [`size_layer`], with getters only: a clocked present's drawable is
++/// sized by the show thread before its own `nextDrawable` (`clock::show`),
++/// since `setDrawableSize:` with a new size waits while that thread is
++/// inside `nextDrawable` on the layer.
+ fn retain_and_measure(
+     layer: MetalHandle<CAMetalLayerKind>,
+     attachment: Option<&Arc<attachment::Attachment>>,
+     source_size: (u32, u32),
+ ) -> Option<(Retained<CAMetalLayer>, Option<DrawableSizes>)> {
+     let layer = IntoRetainedLayer::into_retained(layer)?;
+-    let screen = attachment.map_or(ScreenPixels::UNKNOWN, |att| att.screen_pixels());
+-    let sizes = super::layer::drawable_sizes(&layer, &screen, Some(source_size));
+-    if let (Some(att), Some(sizes)) = (attachment, sizes.as_ref()) {
+-        log_drawable_cap(att, sizes, &screen);
+-    }
++    let sizes = measure_layer(&layer, attachment, source_size);
+     Some((layer, sizes))
+ }
+ 
+@@ -1130,8 +1290,11 @@ fn present_inputs(
+     queue: &ProtocolObject<dyn MTLCommandQueue>,
+     seq: u64,
+ ) -> Result<PresentInputs, &'static str> {
+-    let packet = inner.pending.front().ok_or("drop-gone")?;
+-    debug_assert_eq!(packet.seq, seq, "only the presenter pops");
++    let packet = inner
++        .pending
++        .front()
++        .filter(|packet| packet.seq == seq)
++        .ok_or("drop-gone")?;
+     let source_handle = packet.slot.map_or(packet.source, |index| {
+         inner.slots[index]
+             .as_ref()
+@@ -1156,21 +1319,21 @@ fn present_inputs(
+     Ok((source, cb))
+ }
+ 
+-/// Take the front packet `seq` out of the queue: its present buffer committed when `committed`.
++/// Take the front packet out of the queue if it is still `seq`; committed when `committed`.
+ ///
+ /// A packet consumed either way frees the submit that waits for it; only a
+-/// committed one is what an idle wait retires.
++/// committed one is what an idle wait retires. Leaves the queue and counters
++/// untouched when `seq` is no longer at the front.
+ fn pop_front(inner: &mut Inner, seq: u64, committed: bool) -> Option<PresentPacket> {
+-    let packet = inner.pending.pop_front();
+-    debug_assert!(
+-        packet.as_ref().is_none_or(|packet| packet.seq == seq),
+-        "only the presenter pops"
+-    );
+-    inner.committed_present_seq = inner.committed_present_seq.max(seq);
++    if inner.pending.front().is_none_or(|packet| packet.seq != seq) {
++        return None;
++    }
++    let packet = inner.pending.pop_front()?;
++    inner.committed_present_seq = inner.committed_present_seq.max(packet.seq);
+     if committed {
+-        inner.presented_seq = seq;
++        inner.presented_seq = inner.presented_seq.max(packet.seq);
+     }
+-    packet
++    Some(packet)
+ }
+ 
+ /// One present into a window under a present clock: the pass into a ring slot, then the hold.
+@@ -1448,13 +1611,5 @@ fn log_drawable_cap(att: &attachment::Attachment, sizes: &DrawableSizes, screen:
+     );
+ }
+ 
+-/// Pop the front packet under the caller's lock and consume it unpresented.
+-fn pop_and_drop(inner: &mut MutexGuard<'_, Inner>, state: &PresentState) {
+-    if let Some(packet) = inner.pending.pop_front() {
+-        drop_packet(inner, packet);
+-    }
+-    state.submit_cv.notify_all();
+-}
+-
+ #[cfg(test)]
+ mod tests;
+diff --git a/unix/unix/src/metal/presenter/clock/tests/resize.rs b/unix/unix/src/metal/presenter/clock/tests/resize.rs
+index f0278cb..6916463 100644
+--- a/unix/unix/src/metal/presenter/clock/tests/resize.rs
++++ b/unix/unix/src/metal/presenter/clock/tests/resize.rs
+@@ -142,6 +142,7 @@ fn a_resize_while_the_show_thread_waits_leaves_present_on_its_pace() {
+         view,
+         mark: None,
+         ready_at: Instant::now(),
++        latest: false,
+     });
+     let started = AtomicBool::new(false);
+     let stop = AtomicBool::new(false);
+diff --git a/unix/unix/src/metal/presenter/tests.rs b/unix/unix/src/metal/presenter/tests.rs
+index e839c79..519208c 100644
+--- a/unix/unix/src/metal/presenter/tests.rs
++++ b/unix/unix/src/metal/presenter/tests.rs
+@@ -16,7 +16,7 @@ use mtld3d_shared::{
+ };
+ use objc2_metal::MTLPixelFormat;
+ 
+-use super::*;
++use super::{super::submission::SubmissionOutcome, *};
+ 
+ /// The minimum present duration of the paced presents these tests note.
+ const PACING: Duration = Duration::from_millis(16);
+@@ -31,6 +31,36 @@ fn packet(seq: u64, slot: Option<usize>) -> PresentPacket {
+         view: 0,
+         mark: None,
+         ready_at: Instant::now(),
++        latest: false,
++    }
++}
++
++fn latest_packet(seq: u64, view: usize) -> PresentPacket {
++    let mut pkt = packet(seq, None);
++    pkt.view = view;
++    pkt.set_latest(true);
++    pkt
++}
++
++/// An opaque layer handle for identity comparisons, never released.
++///
++/// Callers must wrap packets holding this handle in `ManuallyDrop` or
++/// [`GuardedInner`] so `ReleaseRetain` never touches the fake address, even
++/// when a test panics.
++fn opaque_layer(address: u64) -> MetalHandle<CAMetalLayerKind> {
++    // SAFETY: used only for handle-identity comparisons and never dropped via
++    // `ReleaseRetain`; no Objective-C object is touched.
++    unsafe { MetalHandle::<CAMetalLayerKind>::new(address) }
++}
++
++/// Clears fabricated layer handles in `Inner::pending` on drop, even on unwind.
++struct GuardedInner(Inner);
++
++impl Drop for GuardedInner {
++    fn drop(&mut self) {
++        for pkt in &mut self.0.pending {
++            pkt.layer = MetalHandle::NULL;
++        }
+     }
+ }
+ 
+@@ -798,3 +828,400 @@ fn a_stop_releases_a_clocked_frame_at_once() {
+     assert!(state.lock().pending.is_empty());
+     assert_eq!(floor.load(Ordering::Acquire), 4);
+ }
++
++/// A compatible latest tail is replaced in place without advancing presentation counters.
++///
++/// The first submit onto an empty queue pushes normally without setting
++/// `SnapshotFlags::SUPERSEDED`; the second replaces it in place, sets
++/// `SnapshotFlags::SUPERSEDED`, drains unreported drawable wait time, and
++/// leaves both `committed_present_seq` and `presented_seq` untouched.
++#[test]
++fn a_compatible_latest_tail_is_replaced_in_place() {
++    let state = state_with(empty_inner());
++    state.lock().note_drawable_wait(4_500);
++
++    let mut first_outcome = SubmissionOutcome::new();
++    let mut first_committed = false;
++    assert!(
++        try_commit_latest(&state, &mut first_outcome, latest_packet(1, 0x10), || {
++            first_committed = true;
++        })
++        .is_ok(),
++        "empty queue takes the latest fast path"
++    );
++    assert!(first_committed);
++    assert!(
++        !first_outcome
++            .snapshot_flags
++            .contains(SnapshotFlags::SUPERSEDED)
++    );
++    assert_eq!(first_outcome.drawable_wait_ns, 4_500);
++
++    state.lock().note_drawable_wait(2_500);
++    let mut second_outcome = SubmissionOutcome::new();
++    let mut second_committed = false;
++    assert!(
++        try_commit_latest(&state, &mut second_outcome, latest_packet(2, 0x10), || {
++            second_committed = true;
++        })
++        .is_ok(),
++        "compatible latest tail is superseded in place"
++    );
++    assert!(second_committed);
++    assert!(
++        second_outcome
++            .snapshot_flags
++            .contains(SnapshotFlags::SUPERSEDED)
++    );
++    assert!(!second_outcome.snapshot_flags.contains(SnapshotFlags::TAKEN));
++    assert_eq!(second_outcome.drawable_wait_ns, 2_500);
++
++    let inner = state.lock();
++    assert_eq!(inner.pending.len(), 1);
++    assert_eq!(inner.pending.front().map(|pkt| pkt.seq), Some(2));
++    assert_eq!(inner.committed_present_seq, 0);
++    assert_eq!(inner.presented_seq, 0);
++    assert_eq!(inner.unreported_drawable_wait_ns, 0);
++}
++
++/// Superseding a snapshotted tail clears its slot reader only when `reader == old_seq`.
++#[test]
++fn superseding_a_snapshotted_tail_clears_only_its_own_slot_reader() {
++    let mut inner = empty_inner();
++    inner.slots[0] = Some(slot(5));
++    inner.slots[1] = Some(slot(4));
++    inner.slots[2] = Some(slot(9));
++    inner.pending.push_back(packet(4, Some(1)));
++    let mut tail = latest_packet(5, 0x10);
++    tail.slot = Some(0);
++    inner.pending.push_back(tail);
++    let state = state_with(inner);
++
++    let mut outcome = SubmissionOutcome::new();
++    assert!(try_commit_latest(&state, &mut outcome, latest_packet(6, 0x10), || {}).is_ok());
++    assert!(outcome.snapshot_flags.contains(SnapshotFlags::SUPERSEDED));
++    {
++        let mut inner = state.lock();
++        assert_eq!(inner.pending.len(), 2);
++        assert_eq!(inner.pending[0].seq, 4);
++        assert_eq!(inner.pending[0].slot, Some(1));
++        assert_eq!(inner.pending[1].seq, 6);
++        assert_eq!(inner.pending[1].slot, None);
++        assert_eq!(inner.slots[0].as_ref().map(|s| s.reader), Some(0));
++        assert_eq!(inner.slots[1].as_ref().map(|s| s.reader), Some(4));
++        assert_eq!(inner.slots[2].as_ref().map(|s| s.reader), Some(9));
++        assert_eq!(inner.committed_present_seq, 0);
++        assert_eq!(inner.presented_seq, 0);
++
++        // Point the tail at slot 2 whose reader belongs to another sequence.
++        inner.pending[1].slot = Some(2);
++    }
++
++    let mut second_outcome = SubmissionOutcome::new();
++    assert!(try_commit_latest(&state, &mut second_outcome, latest_packet(7, 0x10), || {}).is_ok());
++    assert!(
++        second_outcome
++            .snapshot_flags
++            .contains(SnapshotFlags::SUPERSEDED)
++    );
++    let inner = state.lock();
++    assert_eq!(
++        inner.slots[2].as_ref().map(|s| s.reader),
++        Some(9),
++        "a slot owned by another sequence stays untouched"
++    );
++}
++
++/// Paced tails, mismatched targets, and blocking flags decline supersession and fall back.
++#[test]
++fn incompatible_tails_and_flags_do_not_supersede() {
++    use super::super::submission::RetirementCounter;
++
++    // Paced tail with a mark.
++    let floor = AtomicU64::new(0);
++    let state = state_with(empty_inner());
++    // SAFETY: `floor` outlives every use of the signal in this test.
++    state
++        .frame_signal()
++        .attach(unsafe { RetirementCounter::from_address(core::ptr::from_ref(&floor) as u64) });
++    let mut marked_tail = latest_packet(1, 0x10);
++    marked_tail.set_mark(state.frame_signal().note_submission(1, Some(PACING)));
++    state.lock().pending.push_back(marked_tail);
++    let mut outcome = SubmissionOutcome::new();
++    let mut committed = false;
++    assert!(
++        try_commit_latest(&state, &mut outcome, latest_packet(2, 0x10), || {
++            committed = true;
++        })
++        .is_err(),
++        "a marked tail must not be superseded"
++    );
++    assert!(!committed);
++    assert!(!outcome.snapshot_flags.contains(SnapshotFlags::SUPERSEDED));
++
++    // Non-latest tail.
++    let mut inner = empty_inner();
++    let mut non_latest = packet(1, None);
++    non_latest.view = 0x10;
++    inner.pending.push_back(non_latest);
++    let state = state_with(inner);
++    let mut outcome = SubmissionOutcome::new();
++    let mut committed = false;
++    assert!(
++        try_commit_latest(&state, &mut outcome, latest_packet(2, 0x10), || {
++            committed = true;
++        })
++        .is_err(),
++        "a non-latest tail must not be superseded"
++    );
++    assert!(!committed);
++    assert!(!outcome.snapshot_flags.contains(SnapshotFlags::SUPERSEDED));
++
++    // Different view.
++    let mut inner = empty_inner();
++    inner.pending.push_back(latest_packet(1, 0x10));
++    let state = state_with(inner);
++    let mut outcome = SubmissionOutcome::new();
++    let mut committed = false;
++    assert!(
++        try_commit_latest(&state, &mut outcome, latest_packet(2, 0x20), || {
++            committed = true;
++        })
++        .is_err(),
++        "a different view must not supersede"
++    );
++    assert!(!committed);
++
++    // Different layer: test via `is_compatible_latest_tail` on `ManuallyDrop`
++    // packets so a regression can never drop a fabricated non-null handle.
++    let mut first = core::mem::ManuallyDrop::new(latest_packet(1, 0x10));
++    first.layer = opaque_layer(0x1000);
++    let mut same_layer = core::mem::ManuallyDrop::new(latest_packet(2, 0x10));
++    same_layer.layer = opaque_layer(0x1000);
++    let mut other_layer = core::mem::ManuallyDrop::new(latest_packet(3, 0x10));
++    other_layer.layer = opaque_layer(0x2000);
++    assert!(is_compatible_latest_tail(&first, &same_layer));
++    assert!(
++        !is_compatible_latest_tail(&first, &other_layer),
++        "a different layer must not supersede"
++    );
++
++    // Blocking presenter flags: HURRY, DRAIN, and STOP.
++    for flag in [
++        PresenterFlags::HURRY,
++        PresenterFlags::DRAIN,
++        PresenterFlags::STOP,
++    ] {
++        let mut inner = empty_inner();
++        inner.flags.insert(flag);
++        inner.pending.push_back(latest_packet(1, 0x10));
++        let state = state_with(inner);
++        let mut outcome = SubmissionOutcome::new();
++        let mut committed = false;
++        assert!(
++            try_commit_latest(&state, &mut outcome, latest_packet(2, 0x10), || {
++                committed = true;
++            })
++            .is_err(),
++            "{flag:?} must decline latest supersession"
++        );
++        assert!(!committed);
++        assert!(!outcome.snapshot_flags.contains(SnapshotFlags::SUPERSEDED));
++        assert_eq!(state.lock().pending.front().map(|pkt| pkt.seq), Some(1));
++    }
++}
++
++/// Pre-drawable drops ignore a superseded sequence and leave the replacement queued.
++#[test]
++fn identity_tolerant_drops_ignore_a_superseded_front_packet() {
++    use super::super::submission::RetirementCounter;
++
++    let floor = AtomicU64::new(0);
++    let state = state_with(empty_inner());
++    // SAFETY: `floor` outlives every use of the signal in this test.
++    state
++        .frame_signal()
++        .attach(unsafe { RetirementCounter::from_address(core::ptr::from_ref(&floor) as u64) });
++    // An earlier paced present at seq 1 is still outstanding when unpaced
++    // seq 2 is superseded in place by seq 3, followed by a later paced
++    // present at seq 4. Stale drops for seq 2 must neither pop seq 3 nor
++    // release either seq 1 (`release_paced_through(2)`) or seq 4
++    // (`release_paced()`).
++    let earlier_mark = state.frame_signal().note_submission(1, Some(PACING));
++    let _ = state.frame_signal().note_submission(2, None);
++    let _ = state.frame_signal().note_submission(3, None);
++    let mut paced = packet(4, None);
++    paced.set_mark(state.frame_signal().note_submission(4, Some(PACING)));
++    {
++        let mut inner = state.lock();
++        inner.pending.push_back(latest_packet(3, 0x10));
++        inner.pending.push_back(paced);
++    }
++    assert_eq!(floor.load(Ordering::Acquire), 0);
++
++    assert!(!drop_front(&state, 2), "stale seq 2 must not pop seq 3");
++    drop_occluded(&state, 2);
++    assert_eq!(
++        floor.load(Ordering::Acquire),
++        0,
++        "stale occluded drop must not release earlier paced presents"
++    );
++    drop_unshown(&state, 2);
++    assert_eq!(
++        floor.load(Ordering::Acquire),
++        0,
++        "stale unshown drop must not release paced presents"
++    );
++    {
++        let inner = state.lock();
++        assert_eq!(inner.pending.len(), 2);
++        assert_eq!(inner.pending.front().map(|pkt| pkt.seq), Some(3));
++        assert_eq!(inner.committed_present_seq, 0);
++        assert_eq!(inner.presented_seq, 0);
++    }
++
++    // Resolving the earlier paced mark leaves seq 4 outstanding (floor = 3,
++    // not 4), proving stale `drop_unshown` did not clear later paced marks.
++    drop(earlier_mark);
++    assert_eq!(
++        floor.load(Ordering::Acquire),
++        3,
++        "later paced present must remain owed after earlier mark resolves"
++    );
++
++    assert!(drop_front(&state, 3), "matching seq 3 drops normally");
++    let inner = state.lock();
++    assert_eq!(inner.pending.len(), 1);
++    assert_eq!(inner.pending.front().map(|pkt| pkt.seq), Some(4));
++    assert_eq!(inner.committed_present_seq, 3);
++    assert_eq!(inner.presented_seq, 0);
++}
++
++/// Late-latching reads the replacement sequence and advances counters to it on commit.
++#[test]
++fn late_latching_commits_and_pops_the_replacement_sequence() {
++    let state = state_with(empty_inner());
++    let mut outcome = SubmissionOutcome::new();
++    assert!(try_commit_latest(&state, &mut outcome, latest_packet(1, 0x10), || {}).is_ok());
++
++    // While the presenter is unlocked inside `nextDrawable`, seq 2 replaces seq 1.
++    let mut supersede_outcome = SubmissionOutcome::new();
++    assert!(
++        try_commit_latest(
++            &state,
++            &mut supersede_outcome,
++            latest_packet(2, 0x10),
++            || {}
++        )
++        .is_ok()
++    );
++    assert!(
++        supersede_outcome
++            .snapshot_flags
++            .contains(SnapshotFlags::SUPERSEDED)
++    );
++
++    {
++        let mut inner = state.lock();
++        let latched = late_latch_front(&inner, MetalHandle::NULL);
++        assert_eq!(latched, Some(2), "late-latch observes the replacement seq");
++        assert!(
++            pop_front(&mut inner, 1, true).is_none(),
++            "stale seq 1 must not pop seq 2"
++        );
++        let popped = pop_front(&mut inner, 2, true);
++        assert_eq!(popped.as_ref().map(|pkt| pkt.seq), Some(2));
++        assert!(inner.pending.is_empty());
++        assert_eq!(inner.committed_present_seq, 2);
++        assert_eq!(inner.presented_seq, 2);
++    }
++
++    // Empty queue, STOP, and layer mismatch each decline late-latching.
++    {
++        let mut inner = GuardedInner(empty_inner());
++        assert_eq!(late_latch_front(&inner.0, MetalHandle::NULL), None);
++
++        inner.0.pending.push_back(latest_packet(5, 0x10));
++        inner.0.pending[0].layer = opaque_layer(0x1000);
++        assert_eq!(late_latch_front(&inner.0, opaque_layer(0x1000)), Some(5));
++        assert_eq!(late_latch_front(&inner.0, opaque_layer(0x2000)), None);
++        inner.0.flags.insert(PresenterFlags::STOP);
++        assert_eq!(late_latch_front(&inner.0, opaque_layer(0x1000)), None);
++    }
++}
++
++/// `try_commit_latest` runs `commit` while `Inner` is locked and skips it on rejection.
++///
++/// Running `commit` under `Inner` keeps the frame's render work ahead of any
++/// late-latched present buffer on the same queue. When `try_commit_latest`
++/// declines, `commit` stays unexecuted and is returned intact so the fallback
++/// path can run it after `resolve_present_conflict`.
++#[test]
++fn try_commit_latest_holds_inner_during_commit_and_returns_commit_on_rejection() {
++    let state = state_with(empty_inner());
++
++    // Push onto an empty queue: `commit` must observe `state.inner` locked.
++    let mut first_outcome = SubmissionOutcome::new();
++    let mut locked_on_push = false;
++    assert!(
++        try_commit_latest(&state, &mut first_outcome, latest_packet(1, 0x10), || {
++            locked_on_push = state.inner.try_lock().is_err();
++        })
++        .is_ok()
++    );
++    assert!(
++        locked_on_push,
++        "commit must run while state.inner is locked on push"
++    );
++    assert!(
++        state.inner.try_lock().is_ok(),
++        "state.inner must be unlocked after push returns"
++    );
++
++    // Supersede a compatible tail: `commit` must observe `state.inner` locked.
++    let mut second_outcome = SubmissionOutcome::new();
++    let mut locked_on_supersede = false;
++    assert!(
++        try_commit_latest(&state, &mut second_outcome, latest_packet(2, 0x10), || {
++            locked_on_supersede = state.inner.try_lock().is_err();
++        })
++        .is_ok()
++    );
++    assert!(
++        locked_on_supersede,
++        "commit must run while state.inner is locked on supersede"
++    );
++    assert!(
++        state.inner.try_lock().is_ok(),
++        "state.inner must be unlocked after supersede returns"
++    );
++
++    // Rejection (different view): `commit` stays unexecuted and can run on fallback.
++    let mut fallback_outcome = SubmissionOutcome::new();
++    let committed = AtomicBool::new(false);
++    let rejected = try_commit_latest(
++        &state,
++        &mut fallback_outcome,
++        latest_packet(3, 0x20),
++        || {
++            committed.store(true, Ordering::Relaxed);
++        },
++    );
++    assert!(
++        !committed.load(Ordering::Relaxed),
++        "rejection must leave commit unexecuted"
++    );
++    assert!(
++        state.inner.try_lock().is_ok(),
++        "state.inner must be unlocked after rejection"
++    );
++    let Err((returned_packet, returned_commit)) = rejected else {
++        panic!("incompatible view must be rejected");
++    };
++    assert_eq!(returned_packet.seq, 3);
++    returned_commit();
++    assert!(
++        committed.load(Ordering::Relaxed),
++        "returned commit closure must execute on the fallback path"
++    );
++}
+diff --git a/unix/unix/src/metal/submission.rs b/unix/unix/src/metal/submission.rs
+index ef8b9d7..76f256e 100644
+--- a/unix/unix/src/metal/submission.rs
++++ b/unix/unix/src/metal/submission.rs
+@@ -75,6 +75,8 @@ pub struct SubmitDescription {
+     pub draw_retirement: RetirementCounter,
+     pub upload_retirement: RetirementCounter,
+     pub failed_submission: RetirementCounter,
++    /// Whether this present may replace an older unshown immediate present in place.
++    pub immediate_latest: bool,
+ }
+ 
+ /// Arrays borrowed from the payload only during native command replay.
+diff --git a/unix/unix/src/metal/transient/tests.rs b/unix/unix/src/metal/transient/tests.rs
+index 9b5d64b..51f438e 100644
+--- a/unix/unix/src/metal/transient/tests.rs
++++ b/unix/unix/src/metal/transient/tests.rs
+@@ -122,6 +122,7 @@ fn an_unstamped_use_never_retires() {
+         // SAFETY: the counters outlive every stamp use in this test.
+         upload_retirement: unsafe { RetirementCounter::from_address(address(&upload)) },
+         failed_submission: RetirementCounter::NONE,
++        immediate_latest: false,
+     };
+     let unstamped = SubmitStamp::new(&params);
+     assert!(!unstamped.persistent());
+diff --git a/windows/core/src/config.rs b/windows/core/src/config.rs
+index f2b93b8..2d22623 100644
+--- a/windows/core/src/config.rs
++++ b/windows/core/src/config.rs
+@@ -286,6 +286,14 @@ pub struct Mtld3dConfig {
+     /// whose frame times vary. Default: `auto`. File key:
+     /// `present.maxFrameLatency`.
+     pub present_max_frame_latency: u32,
++    /// Replace an unshown immediate present with a newer one instead of waiting.
++    ///
++    /// Applies only to `D3DPRESENT_INTERVAL_IMMEDIATE` swap chains when
++    /// neither `present.maxFps` nor `present.clock` is active. When enabled, a
++    /// newer immediate frame can supersede an older unacquired one so the
++    /// display shows the latest completed image without blocking on earlier
++    /// frames. Default: `false`. File key: `present.immediateLatest`.
++    pub present_immediate_latest: bool,
+     /// Render resolution as a percentage of the reported back buffer, `MetalFX`-upscaled.
+     ///
+     /// `100` (the default) renders at the size the game sees, which is an
+@@ -427,6 +435,7 @@ impl Default for Mtld3dConfig {
+             present_max_fps: 0,
+             present_clock_micro_hz: 0,
+             present_max_frame_latency: 0,
++            present_immediate_latest: false,
+             render_scale_percent: 100,
+             render_lod_bias: true,
+             render_panel_fit: true,
+@@ -617,6 +626,18 @@ pub fn log_options(cfg: &Mtld3dConfig) {
+         "config: present.maxFrameLatency = {}",
+         frame_latency_label(cfg.present_max_frame_latency)
+     );
++    info!(
++        target: crate::LOG_TARGET,
++        "config: present.immediateLatest = {}", cfg.present_immediate_latest
++    );
++    if cfg.present_immediate_latest && (cfg.present_clock_micro_hz != 0 || cfg.present_max_fps != 0)
++    {
++        info!(
++            target: crate::LOG_TARGET,
++            "config: present.immediateLatest has no effect while present.clock or \
++             present.maxFps is set"
++        );
++    }
+     info!(
+         target: crate::LOG_TARGET,
+         "config: render.scale = {}",
+@@ -712,6 +733,9 @@ fn apply(cfg: &mut Mtld3dConfig, source: &str, key: &str, value: &str) {
+         "present.maxFrameLatency" => {
+             assign_frame_latency(source, value, &mut cfg.present_max_frame_latency);
+         }
++        "present.immediateLatest" => {
++            assign_bool(source, key, value, &mut cfg.present_immediate_latest);
++        }
+         "render.scale" => assign_render_scale(source, value, &mut cfg.render_scale_percent),
+         "render.lodBias" => assign_bool(source, key, value, &mut cfg.render_lod_bias),
+         "render.panelFit" => assign_bool(source, key, value, &mut cfg.render_panel_fit),
+diff --git a/windows/core/src/config/tests.rs b/windows/core/src/config/tests.rs
+index 6812ae3..8f7ad85 100644
+--- a/windows/core/src/config/tests.rs
++++ b/windows/core/src/config/tests.rs
+@@ -44,6 +44,7 @@ fn defaults_match_documented_values() {
+     assert_eq!(d.present_max_fps, 0);
+     assert_eq!(d.present_clock_micro_hz, 0, "no clock");
+     assert_eq!(d.present_max_frame_latency, 0, "auto");
++    assert!(!d.present_immediate_latest);
+     assert_eq!(d.render_scale_percent, 100);
+ }
+ 
+@@ -213,6 +214,41 @@ fn present_max_frame_latency_out_of_range_or_garbage_keeps_the_value() {
+     }
+ }
+ 
++#[test]
++fn present_immediate_latest_defaults_off_and_parses() {
++    assert!(
++        !parse(None, "", None).present_immediate_latest,
++        "off by default"
++    );
++    assert!(parse(None, "present.immediateLatest = true\n", None).present_immediate_latest);
++    assert!(parse(None, "present.immediateLatest = TRUE\n", None).present_immediate_latest);
++    assert!(
++        !parse(
++            None,
++            "present.immediateLatest = true\npresent.immediateLatest = false\n",
++            None,
++        )
++        .present_immediate_latest
++    );
++    assert!(
++        !parse(None, "present.immediateLatest = maybe\n", None).present_immediate_latest,
++        "an unparsable value keeps the default"
++    );
++    assert!(
++        parse(None, "", Some("present.immediateLatest=true")).present_immediate_latest,
++        "the env override reaches the key"
++    );
++    assert!(
++        !parse(
++            None,
++            "present.immediateLatest = true\n",
++            Some("present.immediateLatest=false"),
++        )
++        .present_immediate_latest,
++        "the env override wins over the file"
++    );
++}
++
+ #[test]
+ fn render_scale_float_becomes_a_percentage() {
+     assert_eq!(
+diff --git a/windows/core/src/encoder_config.rs b/windows/core/src/encoder_config.rs
+index 9651fea..8404a99 100644
+--- a/windows/core/src/encoder_config.rs
++++ b/windows/core/src/encoder_config.rs
+@@ -43,6 +43,7 @@ impl WireValue for Mtld3dConfig {
+         self.present_max_fps.write_wire(writer)?;
+         self.present_clock_micro_hz.write_wire(writer)?;
+         self.present_max_frame_latency.write_wire(writer)?;
++        self.present_immediate_latest.write_wire(writer)?;
+         self.render_scale_percent.write_wire(writer)?;
+         self.render_lod_bias.write_wire(writer)?;
+         self.render_panel_fit.write_wire(writer)?;
+@@ -79,6 +80,7 @@ impl WireValue for Mtld3dConfig {
+             present_max_fps: <u32>::read_wire(reader)?,
+             present_clock_micro_hz: <u32>::read_wire(reader)?,
+             present_max_frame_latency: <u32>::read_wire(reader)?,
++            present_immediate_latest: <bool>::read_wire(reader)?,
+             render_scale_percent: <u32>::read_wire(reader)?,
+             render_lod_bias: <bool>::read_wire(reader)?,
+             render_panel_fit: <bool>::read_wire(reader)?,
+diff --git a/windows/core/src/encoder_config/tests.rs b/windows/core/src/encoder_config/tests.rs
+index 2616b00..39bda21 100644
+--- a/windows/core/src/encoder_config/tests.rs
++++ b/windows/core/src/encoder_config/tests.rs
+@@ -44,6 +44,7 @@ fn resolved_configuration_preserves_nondefaults() {
+     value.present_max_fps = 123;
+     value.present_clock_micro_hz = 59_940_000;
+     value.present_max_frame_latency = 17;
++    value.present_immediate_latest = !value.present_immediate_latest;
+     value.render_scale_percent = 123;
+     value.render_lod_bias = !value.render_lod_bias;
+     value.render_panel_fit = !value.render_panel_fit;
+diff --git a/windows/core/src/encoder_data.rs b/windows/core/src/encoder_data.rs
+index c2666ac..16e76c5 100644
+--- a/windows/core/src/encoder_data.rs
++++ b/windows/core/src/encoder_data.rs
+@@ -900,6 +900,12 @@ bitflags::bitflags! {
+         /// presenting chain's parameters, so a frame that ends any other way
+         /// keeps them; forwarded through `FrameReset::discard_depth_stencil`.
+         const DISCARD_DEPTH_STENCIL = 1 << 5;
++        /// This present may replace an older unshown immediate present with the latest frame.
++        ///
++        /// Set at `Present` when `present.immediateLatest` is enabled and no
++        /// pacing policy or vsync interval applies to the presenting swap
++        /// chain; never set on a mid-frame `NO_PRESENT` checkpoint.
++        const IMMEDIATE_LATEST = 1 << 6;
+     }
+ }
+ 
+@@ -1177,6 +1183,15 @@ impl FrameData {
+         };
+     }
+ 
++    /// Declare whether this present is eligible for immediate latest-frame replacement.
++    pub const fn set_immediate_latest(&mut self, immediate_latest: bool) {
++        self.flags = if immediate_latest {
++            self.flags.union(FrameDataFlags::IMMEDIATE_LATEST)
++        } else {
++            self.flags.difference(FrameDataFlags::IMMEDIATE_LATEST)
++        };
++    }
++
+     /// Add GPU-capture marks (`GPU_CAPTURE_START` / `GPU_CAPTURE_STOP`) to the frame.
+     pub const fn mark_gpu_capture(&mut self, marks: FrameDataFlags) {
+         self.flags = self.flags.union(marks);
+diff --git a/windows/core/src/encoder_packet/metadata/tests.rs b/windows/core/src/encoder_packet/metadata/tests.rs
+index 1114df8..c29d715 100644
+--- a/windows/core/src/encoder_packet/metadata/tests.rs
++++ b/windows/core/src/encoder_packet/metadata/tests.rs
+@@ -95,6 +95,27 @@ fn the_depth_stencil_discard_flag_crosses_with_the_frame() {
+     }
+ }
+ 
++#[test]
++fn the_immediate_latest_flag_crosses_with_the_frame() {
++    use crate::encoder_data::FrameDataFlags;
++
++    for immediate_latest in [false, true] {
++        let mut frame = frame();
++        frame.set_immediate_latest(immediate_latest);
++        let recorder = FrameRecorder::new();
++        let mut metadata = MetadataStorage::new();
++        metadata.seal(&mut frame, &recorder).unwrap();
++        // SAFETY: frame and recorder retain the initialized header and its only optional payload.
++        let bytes = unsafe { metadata.as_bytes() };
++        // SAFETY: the retained frame contains the initialized canonical header.
++        let view = unsafe { FrameView::from_bytes(bytes) }.unwrap();
++        assert_eq!(
++            view.flags().contains(FrameDataFlags::IMMEDIATE_LATEST),
++            immediate_latest
++        );
++    }
++}
++
+ #[test]
+ fn warmup_capture_is_already_a_command_before_frame_sealing() {
+     let mut frame = frame();
+diff --git a/windows/core/src/present.rs b/windows/core/src/present.rs
+index e55e1d8..31fdb43 100644
+--- a/windows/core/src/present.rs
++++ b/windows/core/src/present.rs
+@@ -313,6 +313,27 @@ pub const fn queued_pacing(held: LayerPacing, want: LayerPacing) -> Option<Layer
+     }
+ }
+ 
++/// Whether a present may replace an older unshown present with the latest frame.
++///
++/// Requires `present.immediateLatest` (`enabled`), no active frame-rate
++/// ceiling (`max_fps == 0`) or present clock (`clock_micro_hz == 0`), and
++/// `D3DPRESENT_INTERVAL_IMMEDIATE` on both the device and the presenting
++/// swap chain.
++#[must_use]
++pub const fn immediate_latest_eligible(
++    enabled: bool,
++    max_fps: u32,
++    clock_micro_hz: u32,
++    device_interval: u32,
++    chain_interval: u32,
++) -> bool {
++    enabled
++        && max_fps == 0
++        && clock_micro_hz == 0
++        && device_interval == D3DPRESENT_INTERVAL_IMMEDIATE
++        && chain_interval == D3DPRESENT_INTERVAL_IMMEDIATE
++}
++
+ /// Which capture marks frame `index` of a `total`-frame diagnostic run carries.
+ ///
+ /// Returns `(start, stop)`: the first frame of the run starts the GPU
+diff --git a/windows/core/src/present/tests.rs b/windows/core/src/present/tests.rs
+index 57dd245..4b0f183 100644
+--- a/windows/core/src/present/tests.rs
++++ b/windows/core/src/present/tests.rs
+@@ -16,7 +16,8 @@ use mtld3d_types::{
+ 
+ use super::{
+     DisplaySync, LayerPacing, clock_rate_for, display_sync_for, effective_max_fps,
+-    interval_divisor, intervals_pace_alike, layer_pacing_for, queued_pacing, requested_mode_rate,
++    immediate_latest_eligible, interval_divisor, intervals_pace_alike, layer_pacing_for,
++    queued_pacing, requested_mode_rate,
+ };
+ 
+ /// `present.clock = 59.94`, in micro-hertz.
+@@ -677,3 +678,86 @@ fn a_chain_that_flips_keeps_each_back_buffer_and_a_front_buffer() {
+     fullscreen.windowed = 0;
+     assert_eq!(swap_chain_buffers(&fullscreen), 2, "fullscreen DISCARD");
+ }
++
++#[test]
++fn immediate_latest_requires_enabled_uncapped_unclocked_immediate_on_both_intervals() {
++    assert!(immediate_latest_eligible(
++        true,
++        0,
++        0,
++        D3DPRESENT_INTERVAL_IMMEDIATE,
++        D3DPRESENT_INTERVAL_IMMEDIATE,
++    ));
++    assert!(
++        !immediate_latest_eligible(
++            false,
++            0,
++            0,
++            D3DPRESENT_INTERVAL_IMMEDIATE,
++            D3DPRESENT_INTERVAL_IMMEDIATE,
++        ),
++        "disabled in config"
++    );
++}
++
++#[test]
++fn immediate_latest_is_ineligible_with_max_fps_or_present_clock() {
++    for max_fps in [1, 60, 120, u32::MAX] {
++        assert!(
++            !immediate_latest_eligible(
++                true,
++                max_fps,
++                0,
++                D3DPRESENT_INTERVAL_IMMEDIATE,
++                D3DPRESENT_INTERVAL_IMMEDIATE,
++            ),
++            "max_fps={max_fps}"
++        );
++    }
++    for clock_micro_hz in [1, NTSC_MICRO_HZ, 1_000_000_000] {
++        assert!(
++            !immediate_latest_eligible(
++                true,
++                0,
++                clock_micro_hz,
++                D3DPRESENT_INTERVAL_IMMEDIATE,
++                D3DPRESENT_INTERVAL_IMMEDIATE,
++            ),
++            "clock_micro_hz={clock_micro_hz}"
++        );
++    }
++    assert!(!immediate_latest_eligible(
++        true,
++        60,
++        NTSC_MICRO_HZ,
++        D3DPRESENT_INTERVAL_IMMEDIATE,
++        D3DPRESENT_INTERVAL_IMMEDIATE,
++    ));
++}
++
++#[test]
++fn immediate_latest_rejects_non_immediate_and_mismatched_intervals() {
++    let non_immediate = [
++        D3DPRESENT_INTERVAL_DEFAULT,
++        D3DPRESENT_INTERVAL_ONE,
++        D3DPRESENT_INTERVAL_TWO,
++        D3DPRESENT_INTERVAL_THREE,
++        D3DPRESENT_INTERVAL_FOUR,
++        0x1234,
++        D3DPRESENT_INTERVAL_ONE | D3DPRESENT_INTERVAL_TWO,
++    ];
++    for interval in non_immediate {
++        assert!(
++            !immediate_latest_eligible(true, 0, 0, interval, interval),
++            "both intervals {interval:#x}"
++        );
++        assert!(
++            !immediate_latest_eligible(true, 0, 0, D3DPRESENT_INTERVAL_IMMEDIATE, interval),
++            "device IMMEDIATE, chain {interval:#x}"
++        );
++        assert!(
++            !immediate_latest_eligible(true, 0, 0, interval, D3DPRESENT_INTERVAL_IMMEDIATE),
++            "device {interval:#x}, chain IMMEDIATE"
++        );
++    }
++}
+diff --git a/windows/d3d9/src/device.rs b/windows/d3d9/src/device.rs
+index c7ee676..eb89dc7 100644
+--- a/windows/d3d9/src/device.rs
++++ b/windows/d3d9/src/device.rs
+@@ -2412,7 +2412,8 @@ impl DeviceInner {
+     pub fn present(&mut self) -> i32 {
+         let discard_depth_stencil =
+             mtld3d_core::present::discards_depth_stencil(&self.present_params);
+-        self.present_texture(MetalHandle::NULL, discard_depth_stencil)
++        let chain_interval = self.present_params.presentation_interval;
++        self.present_texture(MetalHandle::NULL, discard_depth_stencil, chain_interval)
+     }
+ 
+     /// [`Self::present`] showing `texture` in place of the back buffer, unless it is NULL.
+@@ -2422,11 +2423,14 @@ impl DeviceInner {
+     /// `discard_depth_stencil`, the presenting swap chain's
+     /// `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL`: D3D9 drops the depth-stencil
+     /// contents at a `Present` of a chain created with it, whichever chain
+-    /// the device's own present parameters describe.
++    /// the device's own present parameters describe. `chain_interval` is the
++    /// presenting swap chain's `PresentationInterval`, checked beside the
++    /// device's own when deciding `FrameDataFlags::IMMEDIATE_LATEST`.
+     pub fn present_texture(
+         &mut self,
+         texture: MetalHandle<MTLTextureKind>,
+         discard_depth_stencil: bool,
++        chain_interval: u32,
+     ) -> i32 {
+         if let Err(hr) = self.encoder.status() {
+             self.discard_unsendable_frame();
+@@ -2459,8 +2463,16 @@ impl DeviceInner {
+             new_frame.backbuffer_contents = BackbufferContents::Preserved;
+         }
+         let (mut frame, seq) = self.stamp_and_swap(new_frame, false);
++        let immediate_latest = mtld3d_core::present::immediate_latest_eligible(
++            self.config.present_immediate_latest,
++            self.config.present_max_fps,
++            self.config.present_clock_micro_hz,
++            self.present_params.presentation_interval,
++            chain_interval,
++        );
+         frame.present_texture = texture;
+         frame.set_discard_depth_stencil(discard_depth_stencil);
++        frame.set_immediate_latest(immediate_latest);
+ 
+         // The block we measure belongs to the frame that will next be
+         // observed by the encoder — the one we just swapped in. The
+diff --git a/windows/d3d9/src/swapchain.rs b/windows/d3d9/src/swapchain.rs
+index ee8b11f..6bbc32f 100644
+--- a/windows/d3d9/src/swapchain.rs
++++ b/windows/d3d9/src/swapchain.rs
+@@ -409,7 +409,8 @@ extern "system" fn swapchain_present(
+     }
+     let discard_depth_stencil =
+         mtld3d_core::present::discards_depth_stencil(&obj.inner().present_params);
+-    let hr = dev.present_texture(obj.present_texture(), discard_depth_stencil);
++    let chain_interval = obj.inner().present_params.presentation_interval;
++    let hr = dev.present_texture(obj.present_texture(), discard_depth_stencil, chain_interval);
+     dev.state_code(hr)
+ }
+ 
+diff --git a/windows/tests/COVERAGE.md b/windows/tests/COVERAGE.md
+index 0f2e150..66c256b 100644
+--- a/windows/tests/COVERAGE.md
++++ b/windows/tests/COVERAGE.md
+@@ -92,18 +92,19 @@ killed gives it up as it exits. A test that has to wait for another
+ process's turn says so on stderr, which the runner keeps for a process that
+ ended with tests unaccounted for, so a timed-out test's kept stderr shows
+ whether it was waiting.
+-Eleven options are gated this way today:
++Twelve options are gated this way today:
+ `shader.asyncCompile` in `async_compile.rs` (the rest of the suite runs it
+ off), `buffer.ignoreLockBounds` in `buffers.rs`, `depth.aliasSameSize` in
+ `render_target.rs`, `render.scale` in `render_scale.rs` and
+ `implicit_surface.rs`, for the quantities that convert between the reported and
+ rasterized spaces instead of staying in one of them, `cursor.software` in
+ `win32/device.rs` and `win32/cursor_resize.rs`, `debug.presentGateFile` in
+-`present_split.rs` and `frame_latency.rs`, `debug.presentOccluded` in
+-`device.rs`, `win32/device.rs`, `present_split.rs`, `additional_swap_chain.rs`
+-and the `native/` tree (each in a workload child of its own, which counts the
+-drawables it acquires) and in `frame_latency.rs` (on the test's own
+-interface, not in a workload child),
++`present_split.rs`, `present_latest.rs` and `frame_latency.rs`,
++`debug.presentOccluded` in `device.rs`, `win32/device.rs`, `present_split.rs`,
++`present_latest.rs`, `additional_swap_chain.rs` and the `native/` tree (each in
++a workload child of its own, which counts the drawables it acquires) and in
++`frame_latency.rs` (on the test's own interface, not in a workload child),
++`present.immediateLatest` in `present_latest.rs`,
+ `debug.failNextSubmit` in `lock_lifetime.rs` (in a workload child of its own,
+ which reads its own log), `buffer.drawTimeUpload` in `lock_lifetime.rs` (each
+ case in a workload child of its own), and
+@@ -167,6 +168,7 @@ same change.
+ | `draw.rs` | XYZRHW screen-space quad; every accepted primitive type (point/line/linestrip/tristrip); triangle fans through `DrawPrimitiveUP` (including a 300 triangle fan that outgrows the encoder's shared index pattern mid-frame), `DrawPrimitive` (bound stream, `StartVertex`, and the same mid-frame pattern growth) and `DrawIndexedPrimitive` (bound 16-bit indices, `StartIndex` + `BaseVertexIndex`, and two fans in one `D3DUSAGE_WRITEONLY` `D3DPOOL_DEFAULT` index buffer whose CPU copy was released, so the indices are read back off the GPU and the second fan is written through a later announced window), all rewritten as triangle lists; `DrawIndexedPrimitiveUP`; inline indices and inline vertex streams past 4 KiB each drawing from their own payload over three back-to-back frames whose oversized streams outgrow the unix upload ring's first chunk mid-frame; clear/draw/target-switch/load/draw pass sequences preserving both draw contributions for bound, inline and fan-rewritten generated indices; `ProcessVertices` transforming through the current FVF, and rejected from an explicit declaration. Indexed fans after a partial static WRITEONLY index-buffer refill preserve untouched indices and consume queued disjoint writes for both index formats; a fan during a partial lock sees that write and leaves the same lock pointer writable after readback, beside a full-buffer mapped-write control. A zero primitive count is `D3D_OK` and draws nothing on all four draw entry points for every primitive type, fans included, and a zero vertex stride is `INVALIDCALL` for `DrawPrimitiveUP` and `DrawIndexedPrimitiveUP` at any count. |
+ | `points.rs` | A2M/RESZ preserving numeric point size across frame/uniform rebuilds, Reset and snapshot/recorded state blocks whose raw POINTSIZE no longer describes their captured component. `D3DRS_POINTSIZE` sizing the square; an XYZ-only point under an ortho projection (Wine's test_pointsize shape); several sizes in one scene with a Clear between scenes and no Present; `POINTSIZE_MIN`/`MAX` clamp; `D3DFVF_PSIZE` per-vertex size; `POINTSCALEENABLE` with the viewport-height factor and eye-distance attenuation; programmable VS `oPts` vs the render-state default; point sprites through fixed-function and `ps_2_0` texcoords (quadrant texture), and the sprite state leaving triangles alone. The probes one pixel either side of a square's edge, and the one-pixel points whose every probe is a boundary, assert at the default `render.scale` alone; every extent with room around it is asserted at any scale. |
+ | `present_split.rs` | A device under `debug.presentGateFile` presenting once with its presenter parked on the gate, then clearing again and reading the back buffer through a read-only `LockRect` while it stays parked, the read-back showing the unpresented clear and the gate still held, and the lifted gate letting the frame out and two more presents through; five presents behind the gate filling every pipeline stage ahead of the presenter without blocking the API thread, in a private executable under `debug.presentOccluded` and `present.maxFrameLatency=30`, then a read-back whose flush hurries all of them and copies each into a slot, completing while parked with the gate still held, the log then counting a drawable for each of the seven presents once the gate lifts; in another private executable paced by a frame cap at the default frame latency, three presents behind the gate, a read-back through their slots, and a fourth present from a worker of a `D3DCREATE_MULTITHREADED` device not returning while the gate stands and returning once it lifts, the log counting six drawables; a gated device parked beside a `D3DCREATE_MULTITHREADED` one that clears, presents and reads back its own colour sixty times from a worker thread, and the gated device's own `GetRenderTargetData` read-back completing while parked. |
++| `present_latest.rs` | Under `present.immediateLatest=true` and `D3DPRESENT_INTERVAL_IMMEDIATE` in a private executable with `debug.presentOccluded=true`, twenty-four presents behind `debug.presentGateFile` return without blocking while the gate stands, a read-only back-buffer `LockRect` reads back the final colour with the gate still held, two more presents and `read_pixel` read back that colour after the gate lifts, and the log counts at least one and strictly fewer than twenty-four acquired drawables. A single-back-buffer `D3DSWAPEFFECT_COPY` chain under `present.immediateLatest=true` and `D3DPRESENT_INTERVAL_IMMEDIATE` preserves the final colour across twelve gated presents, twelve ungated presents, and a `Reset` followed by a clear, present and read-back. In a private executable under `debug.presentOccluded=true` and `present.immediateLatest=true`, four presents paced by `present.maxFps=60` with `D3DPRESENT_INTERVAL_IMMEDIATE` and four presents with `D3DPRESENT_INTERVAL_ONE` each acquire four drawables, bypassing supersession. |
+ | `clip_planes.rs` | Fixed-function plane keeping the positive side and released when disabled; world-space semantics under a translated view; `D3DRS_CLIPPING` gating; two sparse-index planes intersecting; RHW geometry ignoring the planes; clip-space semantics under a programmable VS; `D3DSBT_ALL` capture/apply round trip that renders; inverse-view refresh through multiplication, state restoration, clipping toggles and reset, with point-state changes and Present between draws; a `MultiplyTransform(VIEW)` between two draws of one frame moves the world-space plane for the second draw; `Reset` returning all six planes to zero, so a plane enabled after it clips nothing. |
+ | `win32/cursor_resize.rs` | A shown hardware cursor hidden by a `ShowCursor(FALSE)` made outside any window message after a minimise `WM_SIZE`, a deactivating `WM_ACTIVATE`, a restore `WM_SIZE` and an activating `WM_ACTIVATE`, the first and the second such hide alike, which is a mouselook after a restore. A restore replayed the way Wine sends it inside one outer message (`WM_HARNESS_RESTORE`), a real `SetWindowPos` back to the window's size whose `WM_WINDOWPOSCHANGED` the default procedure answers with the `WM_SIZE`, then `WM_ACTIVATEAPP` and `WM_ACTIVATE`, with the window procedure hiding the cursor from its `WM_SIZE`, `WM_ACTIVATEAPP` or `WM_ACTIVATE` handler: the hide dropped and the cursor left shown, and the next hide outside the restore taking. A hide from the window procedure's own handler of a plain `WM_SIZE` dropped, `ShowCursor(TRUE)` then reporting the cursor still shown, and the next hide outside it taking. A hide after a resize and after a maximise taking. A cursor the game hid staying hidden across a minimise, restore and maximise `WM_SIZE`, the next `ShowCursor(TRUE)` reporting it previously hidden. The software cursor (`cursor.software=true`) dropping a hide from the `WM_ACTIVATEAPP` handler of the replayed restore, taking the hide after it, and keeping its blank HCURSOR selected across a minimise and restore `WM_SIZE` while hidden. Two devices on one window, the restore holding the hide the window procedure makes for the first device, to which the window's messages go, and a hide afterwards taking on either device. |
+ | `additional_swap_chain.rs` | On an extended multithreaded device with a 1x1 back buffer, an additional chain's back buffer reporting the size, A8R8G8B8 format, usage and pool the chain asked for while the device's stays 1x1. An R5G6B5 chain's back buffer reporting X8R8G8B8 while its present parameters keep the request, and, in a private executable, the log warning that names the format. A window-sized lockable chain bound as render target 0 taking the viewport of its own size, a sub-rect `StretchRect` out of it past the device's extent, and a `GetRenderTargetData` of all of it at the row pitch its `GetDesc` implies. A clear through a chain and one through the device each staying in its own texture. A multisampled chain resolving at its own size. On a default device, a scene copied out of the back buffer into an additional chain and presented through that chain staying in the device's back buffer: the next frame draws over its top-left corner with no clear under a full viewport, and the pixels past the corner's edges, in the tiles the draw renders and in one it does not reach, still hold the scene, read through a resolve; the same on a 4x multisampled back buffer whose scene is drawn rather than cleared, whose samples the chain's `Present` keeps for the next frame to load. A back buffer released after its chain and the device, whose release is the device's last reference, a private-data probe on it finding the device's reference on the factory still held when the back buffer's texture retires and gone once the release has returned. In a private executable under `debug.presentOccluded`, a `Present` through a 320x200 chain on the 1x1 device drawing the drawable from the chain's back buffer, and the log saying the chain's `PresentationInterval` is not applied. |
+diff --git a/windows/tests/tests/e2e/main.rs b/windows/tests/tests/e2e/main.rs
+index 9ad0831..332ea1b 100644
+--- a/windows/tests/tests/e2e/main.rs
++++ b/windows/tests/tests/e2e/main.rs
+@@ -70,6 +70,7 @@ mod null_target;
+ mod one_off_passes;
+ mod packed10;
+ mod points;
++mod present_latest;
+ mod present_split;
+ mod query;
+ mod range_fog;
+diff --git a/windows/tests/tests/e2e/present_latest.rs b/windows/tests/tests/e2e/present_latest.rs
+new file mode 100644
+index 0000000..56641c8
+--- /dev/null
++++ b/windows/tests/tests/e2e/present_latest.rs
+@@ -0,0 +1,269 @@
++//! Opt-in latest-frame presentation (`present.immediateLatest`) for uncapped `IMMEDIATE`.
++//!
++//! With `present.immediateLatest=true`, uncapped `D3DPRESENT_INTERVAL_IMMEDIATE`
++//! presents supersede an unpresented pending packet in place instead of waiting
++//! for `nextDrawable` or filling the hurry snapshot ring, so a parked presenter
++//! (`debug.presentGateFile`) never blocks the API thread past the pipeline
++//! depth. Single-back-buffer `D3DSWAPEFFECT_COPY` read-back and `Reset` keep
++//! the final frame intact, and paced modes (`present.maxFps` or
++//! `D3DPRESENT_INTERVAL_ONE`) bypass supersession so every present acquires its
++//! own drawable.
++
++use mtld3d_tests::{Harness, HarnessConfig, assert_pixel_eq};
++use mtld3d_types::{
++    D3D_OK, D3DLOCK_READONLY, D3DPRESENT_INTERVAL_IMMEDIATE, D3DPRESENT_INTERVAL_ONE,
++    D3DSWAPEFFECT_COPY,
++};
++
++use super::{
++    device::{
++        DRAWABLE_LOG_FILTER, await_acquired_drawables, run_in_private_log_child_with, running_as,
++    },
++    present_split::gate_file,
++};
++
++/// The name the workload child of the coalescing test runs under.
++const COALESCE_CHILD_NAME: &str = "present-latest-coalesce.exe";
++
++/// The coalescing child's configuration: occluded drawables and latest-frame presentation.
++const COALESCE_ENTRIES: &str = "debug.presentOccluded=true;present.immediateLatest=true";
++
++/// The name the workload child of the paced-bypass test runs under.
++const PACED_CHILD_NAME: &str = "present-latest-paced.exe";
++
++/// The paced-bypass child's configuration: occluded drawables, latest-frame, and a 60 Hz cap.
++const PACED_ENTRIES: &str =
++    "debug.presentOccluded=true;present.immediateLatest=true;present.maxFps=60";
++
++/// Twenty-four gated `IMMEDIATE` presents coalesce without blocking and preserve the final frame.
++///
++/// The workload runs in a process of its own under [`COALESCE_ENTRIES`], holds
++/// a [`gate_file`] ahead of `nextDrawable`, submits 24 alternating clears well
++/// past the five-slot pipeline depth, reads back the final colour while the
++/// gate still stands, lifts the gate, submits two more frames, and checks that
++/// at least one and strictly fewer than 24 drawables were acquired.
++#[test]
++fn immediate_latest_coalesces_gated_presents_without_blocking() {
++    if running_as(COALESCE_CHILD_NAME) {
++        coalesce_workload();
++        return;
++    }
++    run_in_private_log_child_with(COALESCE_CHILD_NAME, DRAWABLE_LOG_FILTER, COALESCE_ENTRIES);
++}
++
++/// Submit 24 gated uncapped `IMMEDIATE` presents, read back, lift the gate, and check drawables.
++fn coalesce_workload() {
++    const PRESENTS: u32 = 24;
++    const FIRST: u32 = 0xFFFF_0000;
++    const SECOND: u32 = 0xFF00_FF00;
++    const FINAL: u32 = 0xFF00_00FF;
++
++    let (gate, entry) = gate_file("latest-coalesce");
++    let h = Harness::create(&HarnessConfig {
++        config_entries: entry,
++        presentation_interval: D3DPRESENT_INTERVAL_IMMEDIATE,
++        ..HarnessConfig::default()
++    });
++    for frame in 0..PRESENTS {
++        let color = if frame + 1 == PRESENTS {
++            FINAL
++        } else if frame & 1 == 0 {
++            FIRST
++        } else {
++            SECOND
++        };
++        assert_eq!(h.clear_target(color), D3D_OK, "clear frame {frame}");
++        assert_eq!(h.present(), D3D_OK, "present frame {frame} while gated");
++    }
++    assert!(
++        gate.exists(),
++        "nothing lifted the gate across {PRESENTS} gated presents"
++    );
++    {
++        let backbuffer = h.back_buffer(0);
++        let locked = backbuffer.lock_rect(D3DLOCK_READONLY);
++        assert_pixel_eq(
++            locked.as_u32(1)[0],
++            FINAL,
++            "the back buffer holds the final frame while the gate stands",
++        );
++        assert!(
++            gate.exists(),
++            "nothing on the read-back path lifted the gate"
++        );
++    }
++    std::fs::remove_file(&gate).expect("remove the gate file");
++    for _ in 0..2 {
++        h.render_once(FINAL, |_| {});
++    }
++    assert_pixel_eq(h.read_pixel(1, 1), FINAL, "after the gate was lifted");
++
++    let hwnd = h.hwnd();
++    // Dropping the harness waits for the presenter to go idle before counting
++    // acquired drawables from the private log.
++    drop(h);
++    let acquired = await_acquired_drawables(hwnd, 1);
++    let max_expected = usize::try_from(PRESENTS).expect("a present count fits usize");
++    assert!(
++        !acquired.is_empty() && acquired.len() < max_expected,
++        "expected between 1 and {} acquired drawables across {PRESENTS} gated presents, got {}",
++        max_expected - 1,
++        acquired.len()
++    );
++}
++
++/// Single-back-buffer `D3DSWAPEFFECT_COPY` preserves read-back across gated presents and `Reset`.
++///
++/// Clears and presents twelve distinct colours while gated and twelve more
++/// after the gate lifts, checks back-buffer read-back matches the final colour
++/// each time, then resets the `COPY` chain and checks a post-reset frame.
++#[test]
++fn immediate_latest_preserves_copy_single_backbuffer_readback() {
++    const PRESENTS: u32 = 12;
++    const FINAL_GATED: u32 = 0xFF33_AA55;
++    const FINAL_UNGATED: u32 = 0xFFCC_4422;
++    const POST_RESET: u32 = 0xFF22_66EE;
++
++    let (gate, gate_entry) = gate_file("latest-copy");
++    let entries = format!("{gate_entry};present.immediateLatest=true");
++    let h = Harness::create(&HarnessConfig {
++        config_entries: Box::leak(entries.into_boxed_str()),
++        swap_effect: D3DSWAPEFFECT_COPY,
++        back_buffer_count: 1,
++        presentation_interval: D3DPRESENT_INTERVAL_IMMEDIATE,
++        ..HarnessConfig::default()
++    });
++    for step in 1..=PRESENTS {
++        let color = if step == PRESENTS {
++            FINAL_GATED
++        } else {
++            0xFF00_0000 | (step * 0x0012_100E)
++        };
++        assert_eq!(h.clear_target(color), D3D_OK, "clear gated frame {step}");
++        assert_eq!(h.present(), D3D_OK, "present gated frame {step}");
++    }
++    assert!(
++        gate.exists(),
++        "nothing lifted the gate across {PRESENTS} gated COPY presents"
++    );
++    {
++        let backbuffer = h.back_buffer(0);
++        let locked = backbuffer.lock_rect(D3DLOCK_READONLY);
++        assert_pixel_eq(
++            locked.as_u32(1)[0],
++            FINAL_GATED,
++            "the COPY back buffer holds the final colour while gated",
++        );
++        assert!(
++            gate.exists(),
++            "nothing on the COPY read-back path lifted the gate"
++        );
++    }
++
++    std::fs::remove_file(&gate).expect("remove the gate file");
++    for step in 1..=PRESENTS {
++        let color = if step == PRESENTS {
++            FINAL_UNGATED
++        } else {
++            0xFF00_0000 | (step * 0x000E_1210)
++        };
++        assert_eq!(h.clear_target(color), D3D_OK, "clear ungated frame {step}");
++        assert_eq!(h.present(), D3D_OK, "present ungated frame {step}");
++    }
++    {
++        let backbuffer = h.back_buffer(0);
++        let locked = backbuffer.lock_rect(D3DLOCK_READONLY);
++        assert_pixel_eq(
++            locked.as_u32(1)[0],
++            FINAL_UNGATED,
++            "the COPY back buffer lock matches the final ungated colour",
++        );
++    }
++    assert_pixel_eq(
++        h.read_pixel(1, 1),
++        FINAL_UNGATED,
++        "read_pixel matches the final ungated colour",
++    );
++
++    let mut pp = h.windowed_present_params(640, 480);
++    pp.swap_effect = D3DSWAPEFFECT_COPY;
++    pp.back_buffer_count = 1;
++    pp.presentation_interval = D3DPRESENT_INTERVAL_IMMEDIATE;
++    assert_eq!(h.reset_params(&mut pp), D3D_OK, "Reset COPY chain");
++    assert_eq!(h.clear_target(POST_RESET), D3D_OK, "clear after Reset");
++    assert_eq!(h.present(), D3D_OK, "present after Reset");
++    {
++        let backbuffer = h.back_buffer(0);
++        let locked = backbuffer.lock_rect(D3DLOCK_READONLY);
++        assert_pixel_eq(
++            locked.as_u32(1)[0],
++            POST_RESET,
++            "the COPY back buffer lock matches after Reset",
++        );
++    }
++    assert_pixel_eq(
++        h.read_pixel(1, 1),
++        POST_RESET,
++        "read_pixel matches after Reset",
++    );
++}
++
++/// Paced presentation modes bypass `present.immediateLatest` supersession.
++///
++/// The workload runs in a process of its own under [`PACED_ENTRIES`], submits
++/// four `D3DPRESENT_INTERVAL_IMMEDIATE` presents under `present.maxFps=60` and
++/// verifies four drawables are acquired, then overrides `present.maxFps=0` on
++/// a second device with `D3DPRESENT_INTERVAL_ONE` and verifies four drawables
++/// are acquired there too.
++#[test]
++fn immediate_latest_bypasses_paced_modes() {
++    if running_as(PACED_CHILD_NAME) {
++        paced_workload();
++        return;
++    }
++    run_in_private_log_child_with(PACED_CHILD_NAME, DRAWABLE_LOG_FILTER, PACED_ENTRIES);
++}
++
++/// Verify both `present.maxFps=60` and `D3DPRESENT_INTERVAL_ONE` acquire one drawable per present.
++fn paced_workload() {
++    const PRESENTS: u32 = 4;
++    let expected = usize::try_from(PRESENTS).expect("a present count fits usize");
++
++    let capped = Harness::create(&HarnessConfig {
++        presentation_interval: D3DPRESENT_INTERVAL_IMMEDIATE,
++        ..HarnessConfig::default()
++    });
++    present_colours(&capped, PRESENTS, 0x0020_1010);
++    await_acquired_drawables(capped.hwnd(), expected);
++
++    // Override `present.maxFps` back to 0 so `D3DPRESENT_INTERVAL_ONE` is the
++    // only pacing active alongside `present.immediateLatest=true`. Keep
++    // `capped` live until `vsync` is created so the two windows keep distinct
++    // handles.
++    let vsync = Harness::create(&HarnessConfig {
++        config_entries: "present.maxFps=0",
++        presentation_interval: D3DPRESENT_INTERVAL_ONE,
++        ..HarnessConfig::default()
++    });
++    assert_ne!(
++        vsync.hwnd(),
++        capped.hwnd(),
++        "each device has a window handle of its own"
++    );
++    present_colours(&vsync, PRESENTS, 0x0010_2010);
++    await_acquired_drawables(vsync.hwnd(), expected);
++    drop(vsync);
++    drop(capped);
++}
++
++/// Clear and present `count` frames, each a distinct colour stepped by `stride`.
++fn present_colours(h: &Harness, count: u32, stride: u32) {
++    for step in 1..=count {
++        assert_eq!(
++            h.clear_target(0xFF00_0000 | (step * stride)),
++            D3D_OK,
++            "clear paced frame {step}"
++        );
++        assert_eq!(h.present(), D3D_OK, "present paced frame {step}");
++    }
++}
+-- 
+2.56.1
+

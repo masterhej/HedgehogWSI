@@ -1,0 +1,164 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="565" viewBox="0 0 1160 565" role="img" aria-label="DirectX 8 / 9 / 10 / 11 &amp; Windows Vulkan on Apple M4">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0f18"/>
+      <stop offset="55%" stop-color="#0d1524"/>
+      <stop offset="100%" stop-color="#09101a"/>
+    </linearGradient>
+    <linearGradient id="topAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="cyanEm" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="60%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#be123c"/>
+      <stop offset="100%" stop-color="#f43f5e"/>
+    </linearGradient>
+    <filter id="glowCyan" x="-10%" y="-30%" width="120%" height="160%">
+      <feGaussianBlur stdDeviation="3" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0.5" y="0.5" width="1159" height="564" rx="16" fill="url(#bgGrad)" stroke="#1e293b" stroke-width="1.2"/>
+  <rect x="24" y="0.5" width="1112" height="3" rx="1.5" fill="url(#topAccent)"/>
+
+  <!-- Header -->
+  <g transform="translate(32, 34)">
+    <!-- Mini standardized HedgehogWSI cyber-hedgehog emblem (pure vector) -->
+    <rect x="0" y="-11" width="38" height="38" rx="9" fill="#0f1b2d" stroke="#22d3ee" stroke-opacity="0.65" stroke-width="1.3"/>
+    <path d="M6 17 L11 11 L7 11 L13 4 L11 4 L18 -1 L18 4 L23 -2 L23 5 L27 2 L26 9 L31 14 L29 17 L21 18 L17 19 L12 22 L13 17 L8 20 Z" fill="#132238" stroke="url(#cyanEm)" stroke-width="1.4" stroke-linejoin="round"/>
+    <circle cx="24.5" cy="11.5" r="1.8" fill="#67e8f9"/>
+    <text x="52" y="6" fill="#f8fafc" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="0.2">DirectX 8 / 9 / 10 / 11 &amp; Windows Vulkan on Apple M4</text>
+    <text x="52" y="25" fill="#94a3b8" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400">Live 1280x720 Uncapped A/B Throughput: Stock 120 FPS Core Animation Lock vs. HedgehogWSI Opt-In Presenters</text>
+  </g>
+
+  <!-- Top-right pill badge -->
+  <g transform="translate(924, 26)">
+    <rect x="0" y="0" width="204" height="28" rx="14" fill="#0f1d2e" stroke="#22d3ee" stroke-opacity="0.4" stroke-width="1"/>
+    <circle cx="16" cy="14" r="4" fill="#10b981"/>
+    <text x="28" y="18.5" fill="#cbd5e1" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600">APPLE M4 • LIVE A/B</text>
+  </g>
+
+
+  <g transform="translate(32, 82)">
+    <rect x="0" y="0" width="14" height="10" rx="2.5" fill="url(#redGrad)"/>
+    <text x="20" y="9" fill="#cbd5e1" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Stock (~120 FPS Core Animation Lock)</text>
+    <rect x="268" y="0" width="14" height="10" rx="2.5" fill="url(#cyanEm)"/>
+    <text x="288" y="9" fill="#e2e8f0" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="600">HedgehogWSI Opt-In Presenter (FPS)</text>
+    <rect x="536" y="0" width="14" height="10" rx="2.5" fill="#1e293b" stroke="#22d3ee" stroke-opacity="0.5"/>
+    <text x="556" y="9" fill="#94a3b8" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Multiplier badge = exact speedup vs. stock</text>
+  </g>
+
+  <line x1="340.0" y1="112" x2="340.0" y2="502" stroke="#1e293b" stroke-width="1"/>
+  <text x="340.0" y="520" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">0</text>
+  <line x1="477.8" y1="112" x2="477.8" y2="502" stroke="#1e293b" stroke-width="1"/>
+  <text x="477.8" y="520" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">2,000</text>
+  <line x1="615.6" y1="112" x2="615.6" y2="502" stroke="#1e293b" stroke-width="1"/>
+  <text x="615.6" y="520" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">4,000</text>
+  <line x1="753.3" y1="112" x2="753.3" y2="502" stroke="#1e293b" stroke-width="1"/>
+  <text x="753.3" y="520" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">6,000</text>
+  <line x1="891.1" y1="112" x2="891.1" y2="502" stroke="#1e293b" stroke-width="1"/>
+  <text x="891.1" y="520" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">8,000</text>
+  <line x1="960.0" y1="112" x2="960.0" y2="502" stroke="#1e293b" stroke-width="1"/>
+  <text x="960.0" y="520" text-anchor="middle" fill="#64748b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11">9,000</text>
+  <line x1="348.3" y1="112" x2="348.3" y2="502" stroke="#f43f5e" stroke-opacity="0.5" stroke-width="1" stroke-dasharray="3,3"/>
+  <rect x="24" y="114" width="1112" height="50" rx="8" fill="#111a2a" fill-opacity="0.55"/>
+  <rect x="34" y="128" width="78" height="22" rx="6" fill="#22d3ee" fill-opacity="0.14" stroke="#22d3ee" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="73" y="143" text-anchor="middle" fill="#22d3ee" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">DX9 32-bit</text>
+  <text x="124" y="138" fill="#f1f5f9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">mtld3d v0.19.1</text>
+  <text x="124" y="154" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Mach9 arm64 • zero-copy</text>
+  <rect x="340" y="126" width="10.0" height="8" rx="3" fill="url(#redGrad)"/>
+  <text x="356.0" y="133.5" fill="#fda4af" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">119.9</text>
+  <rect x="340" y="138" width="592.0" height="17" rx="5" fill="url(#cyanEm)"/>
+  <text x="978" y="146" fill="#f8fafc" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">8,594 FPS</text>
+  <rect x="1058" y="130" width="66" height="24" rx="12" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1091" y="146" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">71.7x</text>
+  <rect x="34" y="184" width="78" height="22" rx="6" fill="#22d3ee" fill-opacity="0.14" stroke="#22d3ee" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="73" y="199" text-anchor="middle" fill="#22d3ee" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">DX9 64-bit</text>
+  <text x="124" y="194" fill="#f1f5f9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">mtld3d v0.19.1</text>
+  <text x="124" y="210" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">ARM64X • zero-copy</text>
+  <rect x="340" y="182" width="10.0" height="8" rx="3" fill="url(#redGrad)"/>
+  <text x="356.0" y="189.5" fill="#fda4af" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">119.9</text>
+  <rect x="340" y="194" width="558.8" height="17" rx="5" fill="url(#cyanEm)"/>
+  <text x="978" y="202" fill="#f8fafc" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">8,111 FPS</text>
+  <rect x="1058" y="186" width="66" height="24" rx="12" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1091" y="202" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">67.6x</text>
+  <rect x="24" y="226" width="1112" height="50" rx="8" fill="#111a2a" fill-opacity="0.55"/>
+  <rect x="34" y="240" width="78" height="22" rx="6" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="73" y="255" text-anchor="middle" fill="#38bdf8" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">Vulkan x64</text>
+  <text x="124" y="250" fill="#f1f5f9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">MoltenVK 1.4.3</text>
+  <text x="124" y="266" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">CrossOver 26.3 • MTLEvent</text>
+  <rect x="340" y="238" width="10.0" height="8" rx="3" fill="url(#redGrad)"/>
+  <text x="356.0" y="245.5" fill="#fda4af" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">119.5</text>
+  <rect x="340" y="250" width="543.1" height="17" rx="5" fill="url(#cyanEm)"/>
+  <text x="978" y="258" fill="#f8fafc" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">7,883 FPS</text>
+  <rect x="1058" y="242" width="66" height="24" rx="12" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1091" y="258" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">66.0x</text>
+  <rect x="34" y="296" width="78" height="22" rx="6" fill="#34d399" fill-opacity="0.14" stroke="#34d399" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="73" y="311" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">DX9 32-bit</text>
+  <text x="124" y="306" fill="#f1f5f9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">WineD3D + MoltenVK</text>
+  <text x="124" y="322" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">CrossOver 26.3 • Rosetta 2</text>
+  <rect x="340" y="294" width="10.0" height="8" rx="3" fill="url(#redGrad)"/>
+  <text x="356.0" y="301.5" fill="#fda4af" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">119.1</text>
+  <rect x="340" y="306" width="365.6" height="17" rx="5" fill="url(#cyanEm)"/>
+  <text x="978" y="314" fill="#f8fafc" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">5,307 FPS</text>
+  <rect x="1058" y="298" width="66" height="24" rx="12" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1091" y="314" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">44.6x</text>
+  <rect x="24" y="338" width="1112" height="50" rx="8" fill="#111a2a" fill-opacity="0.55"/>
+  <rect x="34" y="352" width="78" height="22" rx="6" fill="#a78bfa" fill-opacity="0.14" stroke="#a78bfa" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="73" y="367" text-anchor="middle" fill="#a78bfa" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">DX11 x64</text>
+  <text x="124" y="362" fill="#f1f5f9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">DXVK-macOS + MVK</text>
+  <text x="124" y="378" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">CrossOver 26.3 • FLIP_DISCARD</text>
+  <rect x="340" y="350" width="10.0" height="8" rx="3" fill="url(#redGrad)"/>
+  <text x="356.0" y="357.5" fill="#fda4af" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">119.0</text>
+  <rect x="340" y="362" width="232.9" height="17" rx="5" fill="url(#cyanEm)"/>
+  <text x="978" y="370" fill="#f8fafc" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">3,380 FPS</text>
+  <rect x="1058" y="354" width="66" height="24" rx="12" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1091" y="370" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">28.4x</text>
+  <rect x="34" y="408" width="78" height="22" rx="6" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="73" y="423" text-anchor="middle" fill="#f59e0b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">DX11 x64</text>
+  <text x="124" y="418" fill="#f1f5f9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">DXMT v0.72 Async</text>
+  <text x="124" y="434" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">CrossOver 26.3 • lat=8</text>
+  <rect x="340" y="406" width="10.0" height="8" rx="3" fill="url(#redGrad)"/>
+  <text x="356.0" y="413.5" fill="#fda4af" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">119.9</text>
+  <rect x="340" y="418" width="123.6" height="17" rx="5" fill="url(#cyanEm)"/>
+  <text x="978" y="426" fill="#f8fafc" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">1,794 FPS</text>
+  <rect x="1058" y="410" width="66" height="24" rx="12" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1091" y="426" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">15.0x</text>
+  <rect x="24" y="450" width="1112" height="50" rx="8" fill="#111a2a" fill-opacity="0.55"/>
+  <rect x="34" y="464" width="78" height="22" rx="6" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="73" y="479" text-anchor="middle" fill="#f59e0b" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700">DX11 x64</text>
+  <text x="124" y="474" fill="#f1f5f9" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">DXMT v0.72 Async</text>
+  <text x="124" y="490" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">CrossOver 26.3 • default lat=3</text>
+  <rect x="340" y="462" width="10.0" height="8" rx="3" fill="url(#redGrad)"/>
+  <text x="356.0" y="469.5" fill="#fda4af" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">119.9</text>
+  <rect x="340" y="474" width="52.2" height="17" rx="5" fill="url(#cyanEm)"/>
+  <text x="978" y="482" fill="#f8fafc" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">757 FPS</text>
+  <rect x="1058" y="466" width="66" height="24" rx="12" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="1091" y="482" text-anchor="middle" fill="#34d399" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">6.3x</text>
+
+  <line x1="28" y1="523" x2="1132" y2="523" stroke="#1e293b" stroke-width="1"/>
+  <text x="32" y="547" fill="#64748b" font-family="'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Apple M4 (10-core GPU, 16 GiB) • Uncapped SyncInterval=0 / IMMEDIATE • Legacy D3D9 Reset() on mtld3d: 8,612 FPS (4/4 cycles) • All VSync controls untouched</text>
+</svg>

@@ -350,6 +350,24 @@ the same opt-in asynchronous latest-completed-frame presenter architecture to
 both D3D11 and D3D12. No live DirectX 12 CrossOver performance number is claimed
 here; do not treat the D3D11 table as a D3D12 measurement.
 
+## DirectX 9 / 9Ex / 8 on arm64 Wine (CrossOver Preview & Mach9 v0.8.0+) via patched `mtld3d`
+
+Standard CrossOver 26.3 bottles run an Intel/Rosetta `x86_64` Wine loader and
+cannot load `mtld3d.so` (`aarch64-unix`), so `--backend moltenvk --dx9` above
+remains the right DirectX 9 path for CrossOver 26.3 Rosetta bottles.
+
+On **CrossOver Preview arm64 bottles** and **Mach9 v0.8.0+** (arm64 Wine on
+Apple Silicon, macOS 26.4+; Mach9 v0.8.0 requires macOS 27), HedgehogWSI's
+patched `mtld3d` under `upstream/mtld3d/` runs native Metal Direct3D 9,
+Direct3D 9Ex, and Direct3D 8 (`i686` 32-bit and `ARM64X` 64-bit) with opt-in
+zero-copy single-queue latest-frame supersession
+(`present.immediateLatest = true`) and verified legacy non-Ex
+`IDirect3DDevice9::Reset()` support (`4/4` live `Reset()` cycles verified at
+`8,611.51 FPS`). See
+[`../../upstream/mtld3d/README.md`](../../upstream/mtld3d/README.md) for build
+instructions, installation routes, and the full 18-case Apple M4 benchmark
+results.
+
 ## Interpretation and Limits
 
 - These are producer-side throughput and present-call latency measurements. A
