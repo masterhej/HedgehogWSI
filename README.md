@@ -7,6 +7,7 @@
 **Low-latency macOS presentation, JIT frame pacing, and raw mouse input for Vulkan, DirectX 8/9/10/11/12, OpenGL / OpenGL ES, and Metal on Apple Silicon.**
 
 [![Release](https://img.shields.io/github/v/release/masterhej/HedgehogWSI?style=for-the-badge&logo=github&label=Release&color=22d3ee&labelColor=0f172a)](https://github.com/masterhej/HedgehogWSI/releases)
+[![Website](https://img.shields.io/badge/Website-cyberfracture.com-38bdf8?style=for-the-badge&labelColor=0f172a)](https://cyberfracture.com/technologies/hedgehogwsi/)
 [![macOS Apple Silicon](https://img.shields.io/badge/Apple_Silicon-M1%20--%20M4%20arm64-10b981?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a)](#verified-apple-m4-benchmarks)
 [![Metal 3 & 4](https://img.shields.io/badge/Metal-3%20%26%204-38bdf8?style=for-the-badge&logo=apple&logoColor=white&labelColor=0f172a)](#architecture-overview)
 [![Vulkan 1.4](https://img.shields.io/badge/Vulkan-MoltenVK%20%26%20KosmicKrisp-ef4444?style=for-the-badge&logo=vulkan&logoColor=white&labelColor=0f172a)](#2-native-macos-vulkan--real-3d-games)
@@ -22,6 +23,7 @@
 
 <br/>
 
+[Website](https://cyberfracture.com/technologies/hedgehogwsi/) &bull;
 [Overview](#what-is-hedgehogwsi) &bull;
 [Which Backend?](#which-backend-should-i-use) &bull;
 [Benchmarks & Charts](#verified-apple-m4-benchmarks) &bull;
@@ -377,7 +379,7 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 
 - **Originally Built For:** **[SHADOWFRAG](https://shadowfrag.com)** (extracted from our own engine and open-sourced for all macOS gamers and developers)
 - **Author:** **Aleksandr Oreshkin**
-- **Organization / Web:** **[CYBERFRACTURE.COM](https://cyberfracture.com)**
+- **Organization / Web:** **[CYBERFRACTURE.COM (HedgehogWSI)](https://cyberfracture.com/technologies/hedgehogwsi/)**
 - **License:** **[MIT License](LICENSE)** (Copyright (c) 2026 Aleksandr Oreshkin / CYBERFRACTURE.COM)
 
 External upstream projects referenced under `upstream/` (`athei/mtld3d` by Alexander Theissen under the zlib License, MoltenVK, DXMT, Mesa / KosmicKrisp / Zink, Google ANGLE, SDL3) and third-party benchmark suites remain the property of their respective authors under their own licenses.
