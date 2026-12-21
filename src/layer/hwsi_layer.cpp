@@ -55,6 +55,8 @@ struct DeviceData {
     PFN_vkDestroySwapchainKHR destroy_swapchain = nullptr;
     PFN_vkAcquireNextImageKHR acquire = nullptr;
     PFN_vkAcquireNextImage2KHR acquire2 = nullptr;
+    PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
+    PFN_vkCreateComputePipelines create_compute_pipelines = nullptr;
     PFN_vkQueueSubmit queue_submit = nullptr;
     PFN_vkQueueSubmit2 queue_submit2 = nullptr;
     PFN_vkQueuePresentKHR queue_present = nullptr;
@@ -329,6 +331,10 @@ bool load_device_functions(DeviceData &data, VkDevice device) {
         reinterpret_cast<PFN_vkDestroySwapchainKHR>(data.next_gdpa(device, "vkDestroySwapchainKHR"));
     data.acquire = reinterpret_cast<PFN_vkAcquireNextImageKHR>(data.next_gdpa(device, "vkAcquireNextImageKHR"));
     data.acquire2 = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(data.next_gdpa(device, "vkAcquireNextImage2KHR"));
+    data.create_graphics_pipelines =
+        reinterpret_cast<PFN_vkCreateGraphicsPipelines>(data.next_gdpa(device, "vkCreateGraphicsPipelines"));
+    data.create_compute_pipelines =
+        reinterpret_cast<PFN_vkCreateComputePipelines>(data.next_gdpa(device, "vkCreateComputePipelines"));
     data.queue_submit = reinterpret_cast<PFN_vkQueueSubmit>(data.next_gdpa(device, "vkQueueSubmit"));
     data.queue_submit2 = reinterpret_cast<PFN_vkQueueSubmit2>(data.next_gdpa(device, "vkQueueSubmit2"));
     data.queue_present = reinterpret_cast<PFN_vkQueuePresentKHR>(data.next_gdpa(device, "vkQueuePresentKHR"));
@@ -757,6 +763,49 @@ VKAPI_ATTR void VKAPI_CALL layer_get_device_queue2(VkDevice device,
     }
 }
 
+bool records_pipeline_time(VkResult result) {
+#if defined(VK_VERSION_1_3)
+    if (result == VK_PIPELINE_COMPILE_REQUIRED) {
+        return true;
+    }
+#elif defined(VK_EXT_pipeline_creation_cache_control)
+    if (result == VK_PIPELINE_COMPILE_REQUIRED_EXT) {
+        return true;
+    }
+#endif
+    return result == VK_SUCCESS || result == VK_INCOMPLETE;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL layer_create_graphics_pipelines(
+    VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo *infos,
+    const VkAllocationCallbacks *allocator, VkPipeline *pipelines) {
+    const auto data = find_device(device);
+    if (!data || data->create_graphics_pipelines == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const auto started = hwsi_now_ns();
+    const VkResult result = data->create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);
+    if (records_pipeline_time(result)) {
+        data->session.note_pipeline_compile_ns(elapsed_since(started));
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL layer_create_compute_pipelines(
+    VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkComputePipelineCreateInfo *infos,
+    const VkAllocationCallbacks *allocator, VkPipeline *pipelines) {
+    const auto data = find_device(device);
+    if (!data || data->create_compute_pipelines == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const auto started = hwsi_now_ns();
+    const VkResult result = data->create_compute_pipelines(device, cache, count, infos, allocator, pipelines);
+    if (records_pipeline_time(result)) {
+        data->session.note_pipeline_compile_ns(elapsed_since(started));
+    }
+    return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL layer_create_swapchain(VkDevice device,
                                                       const VkSwapchainCreateInfoKHR *pCreateInfo,
                                                       const VkAllocationCallbacks *pAllocator,
@@ -905,6 +954,8 @@ const ProcEntry *device_proc_table(std::size_t &count) {
         {"vkDestroySwapchainKHR", reinterpret_cast<PFN_vkVoidFunction>(layer_destroy_swapchain)},
         {"vkAcquireNextImageKHR", reinterpret_cast<PFN_vkVoidFunction>(layer_acquire)},
         {"vkAcquireNextImage2KHR", reinterpret_cast<PFN_vkVoidFunction>(layer_acquire2)},
+        {"vkCreateGraphicsPipelines", reinterpret_cast<PFN_vkVoidFunction>(layer_create_graphics_pipelines)},
+        {"vkCreateComputePipelines", reinterpret_cast<PFN_vkVoidFunction>(layer_create_compute_pipelines)},
         {"vkQueueSubmit", reinterpret_cast<PFN_vkVoidFunction>(layer_queue_submit)},
         {"vkQueueSubmit2", reinterpret_cast<PFN_vkVoidFunction>(layer_queue_submit2)},
         {"vkQueuePresentKHR", reinterpret_cast<PFN_vkVoidFunction>(layer_queue_present)},
@@ -941,6 +992,12 @@ bool optional_device_proc_available(const DeviceData &data, const char *name) {
     }
     if (std::strcmp(name, "vkAcquireNextImage2KHR") == 0) {
         return data.acquire2 != nullptr;
+    }
+    if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+        return data.create_graphics_pipelines != nullptr;
+    }
+    if (std::strcmp(name, "vkCreateComputePipelines") == 0) {
+        return data.create_compute_pipelines != nullptr;
     }
     if (std::strcmp(name, "vkQueueSubmit2") == 0) {
         return data.queue_submit2 != nullptr;

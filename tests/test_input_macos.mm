@@ -7,9 +7,11 @@
 #import <CoreGraphics/CoreGraphics.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <sched.h>
 
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 static int g_fails = 0;
 
@@ -202,6 +204,44 @@ static void TestQos() {
     CHECK(hwsi_qos_set_current_thread(static_cast<HwsiThreadRole>(99)) == HWSI_ERROR_INVALID_ARGUMENT);
 }
 
+struct QosEpermResults {
+    bool opt_out_applied = false;
+    HwsiResult first = HWSI_ERROR_UNSUPPORTED;
+    HwsiResult invalid_after_latch = HWSI_ERROR_UNSUPPORTED;
+    HwsiResult second = HWSI_ERROR_UNSUPPORTED;
+    HwsiResult third = HWSI_ERROR_UNSUPPORTED;
+};
+
+static void RunQosEpermWorker(QosEpermResults *results) {
+    const int priority = sched_get_priority_min(SCHED_OTHER);
+    if (priority < 0) {
+        return;
+    }
+    struct sched_param param {};
+    param.sched_priority = priority;
+    if (pthread_setschedparam(pthread_self(), SCHED_OTHER, &param) != 0) {
+        return;
+    }
+    results->opt_out_applied = true;
+    results->first = hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_PRESENTER_WORKER);
+    results->invalid_after_latch = hwsi_qos_set_current_thread(static_cast<HwsiThreadRole>(99));
+    results->second = hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_INPUT_WORKER);
+    results->third = hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_RENDER_WORKER);
+}
+
+static void TestQosEpermLatch() {
+    QosEpermResults results{};
+    std::thread worker(RunQosEpermWorker, &results);
+    worker.join();
+    if (!results.opt_out_applied) {
+        return;
+    }
+    CHECK(results.first == HWSI_SUBOPTIMAL);
+    CHECK(results.invalid_after_latch == HWSI_ERROR_INVALID_ARGUMENT);
+    CHECK(results.second == HWSI_SUBOPTIMAL);
+    CHECK(results.third == HWSI_SUBOPTIMAL);
+}
+
 static NSEvent *MakeMouse(CGEventType type, int64_t button_number) {
     CGEventRef raw = CGEventCreateMouseEvent(nullptr, type, CGPointMake(1, 1), kCGMouseButtonLeft);
     if (!raw) {
@@ -266,6 +306,7 @@ int main() {
         TestOtherMouseButtons();
         TestGcMousePoll();
         TestQos();
+        TestQosEpermLatch();
         TestActivityToken();
         [NSEvent setMouseCoalescingEnabled:original];
         if (g_fails != 0) {

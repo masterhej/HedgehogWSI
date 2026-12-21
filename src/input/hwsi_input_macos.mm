@@ -13,6 +13,7 @@
 #include <pthread/qos.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -706,10 +707,20 @@ HwsiResult hwsi_qos_set_current_thread(HwsiThreadRole role) {
     if (!supported) {
         return HWSI_ERROR_INVALID_ARGUMENT;
     }
-    if (pthread_set_qos_class_self_np(qos, 0) != 0) {
-        return HWSI_ERROR_UNSUPPORTED;
+    static thread_local bool qos_eperm_latched = false;
+    if (qos_eperm_latched) {
+        return HWSI_SUBOPTIMAL;
     }
-    return HWSI_OK;
+    errno = 0;
+    const int rc = pthread_set_qos_class_self_np(qos, 0);
+    if (rc == 0) {
+        return HWSI_OK;
+    }
+    if (rc == EPERM || (rc == -1 && errno == EPERM)) {
+        qos_eperm_latched = true;
+        return HWSI_SUBOPTIMAL;
+    }
+    return HWSI_ERROR_UNSUPPORTED;
 }
 
 HwsiActivityToken *hwsi_qos_begin_latency_critical(const char *reason) {

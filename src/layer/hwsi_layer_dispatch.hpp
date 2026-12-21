@@ -102,6 +102,8 @@ struct TelemetrySnapshot {
     TimingSummary present;
     std::uint64_t fifo_frame_count = 0;
     std::uint64_t current_delay_ns = 0;
+    std::uint64_t compile_stall_frames = 0;
+    std::uint64_t pipeline_compile_total_ns = 0;
 };
 
 inline int parse_env_flag(const char *text) {
@@ -270,6 +272,8 @@ inline std::string format_telemetry_json(const TelemetrySnapshot &snap) {
     out += json_u64_field("present_p99_ns", snap.present.p99_ns, true);
     out += json_u64_field("fifo_frame_count", snap.fifo_frame_count, true);
     out += json_u64_field("current_delay_ns", snap.current_delay_ns, true);
+    out += json_u64_field("compile_stall_frames", snap.compile_stall_frames, true);
+    out += json_u64_field("pipeline_compile_total_ns", snap.pipeline_compile_total_ns, true);
     out.push_back('}');
     return out;
 }
@@ -337,6 +341,7 @@ public:
 
     void set_present_mode(VkPresentModeKHR mode) {
         std::lock_guard<std::mutex> lock(mu_);
+        pending_pipeline_compile_ns_ = 0;
         mode_ = mode;
         pace_ = classify_present_mode(mode);
         fifo_ = pace_ == PresentPace::Fifo;
@@ -372,6 +377,11 @@ public:
         last_submit_ns_ = std::max(last_submit_ns_, ns);
     }
 
+    void note_pipeline_compile_ns(std::uint64_t ns) {
+        std::lock_guard<std::mutex> lock(mu_);
+        pending_pipeline_compile_ns_ += std::min(ns, UINT64_MAX - pending_pipeline_compile_ns_);
+    }
+
     void note_present_block_ns(std::uint64_t ns, bool is_fifo) {
         HwsiFrameFeedback feedback{};
         HwsiPacer *pacer = nullptr;
@@ -387,6 +397,8 @@ public:
             feedback.acquire_wait_ns = last_acquire_ns_;
             feedback.submit_block_ns = std::max(last_submit_ns_, ns);
             feedback.is_fifo = is_fifo;
+            feedback.pipeline_compile_ns = pending_pipeline_compile_ns_;
+            pending_pipeline_compile_ns_ = 0;
             pacer = pacer_;
             last_acquire_ns_ = 0;
             last_submit_ns_ = 0;
@@ -440,7 +452,13 @@ public:
             submit_count = submit_.total_count();
             present_count = present_.total_count();
             snap.fifo_frame_count = fifo_frames_;
-            snap.current_delay_ns = hwsi_pacer_recommended_delay_ns(pacer_);
+            HwsiPacerTelemetry telemetry{};
+            telemetry.struct_size = sizeof(telemetry);
+            if (hwsi_pacer_get_telemetry(pacer_, &telemetry) == HWSI_OK) {
+                snap.current_delay_ns = telemetry.current_delay_ns;
+                snap.compile_stall_frames = telemetry.compile_stall_frames;
+                snap.pipeline_compile_total_ns = telemetry.total_pipeline_compile_ns;
+            }
         }
         snap.acquire = summarize_samples(acquire, acquire_count);
         snap.submit = summarize_samples(submit, submit_count);
@@ -478,6 +496,7 @@ private:
     bool fifo_ = false;
     std::uint64_t last_acquire_ns_ = 0;
     std::uint64_t last_submit_ns_ = 0;
+    std::uint64_t pending_pipeline_compile_ns_ = 0;
     std::uint64_t fifo_frames_ = 0;
     std::uint64_t frame_index_ = 0;
     TimingSamples acquire_;

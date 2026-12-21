@@ -72,6 +72,14 @@ public:
     // completed frame matching the current generation (dropping stale-generation frames).
     bool claimFreshestReady(ClaimedFrame &out_frame);
 
+    // GPU completion ends texture ownership independently of display feedback.
+    bool releasePresentingSlot(std::uint32_t slot_index, std::uint64_t generation,
+                               std::uint64_t present_id);
+    // Caller emits at most once per frame, even if the slot has been reused.
+    void recordPresentReceipt(std::uint64_t generation, std::uint64_t present_id,
+                              std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
+                              std::uint64_t present_gpu_ns, bool was_dropped);
+
     // Releases a presenting slot after the presentation blit finishes and records receipt.
     void finishPresenting(std::uint32_t slot_index,
                           std::uint64_t generation,
@@ -100,6 +108,11 @@ public:
     std::uint32_t slotCount() const noexcept;
 
 private:
+    bool releasePresentingSlotLocked(std::uint32_t slot_index, std::uint64_t generation,
+                                     std::uint64_t present_id);
+    void recordPresentReceiptLocked(std::uint64_t generation, std::uint64_t present_id,
+                                    std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
+                                    std::uint64_t present_gpu_ns, bool was_dropped);
     void pushReceiptLocked(const HwsiPresentReceipt &receipt);
     int findFreeSlotLocked() const;
     bool allWorkDrainedLocked() const;
@@ -112,6 +125,8 @@ private:
     std::vector<SlotInfo> slots_;
     int latest_slot_ = -1;
     std::uint64_t generation_ = 1;
+    // Survives claims and unnumbered completions until the next resize.
+    std::uint64_t highest_accepted_present_id_ = 0;
     std::uint32_t width_ = 0;
     std::uint32_t height_ = 0;
     bool shutting_down_ = false;

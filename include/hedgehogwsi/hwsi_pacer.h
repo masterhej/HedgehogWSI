@@ -36,6 +36,12 @@ typedef struct HwsiPacerConfig {
     /* Valid refresh period bounds for presentedTime EMA in milliseconds (default: 2.0..34.0). */
     double min_refresh_ms;
     double max_refresh_ms;
+    /* Optional target frame rate in frames per second (0 disables cadence quantization). */
+    double target_fps;
+    /* Optional fixed display refresh rate in hertz (0 derives it from presented timestamps). */
+    double display_hz;
+    /* Optional minimum frame interval in milliseconds (0 disables the explicit cap). */
+    double min_frame_interval_ms;
 } HwsiPacerConfig;
 
 typedef struct HwsiFrameFeedback {
@@ -53,6 +59,8 @@ typedef struct HwsiFrameFeedback {
     bool present_dropped;
     /* True when running in VSync/FIFO presentation mode. */
     bool is_fifo;
+    /* Time spent compiling or linking a pipeline for this frame in nanoseconds (0 if none). */
+    uint64_t pipeline_compile_ns;
 } HwsiFrameFeedback;
 
 typedef struct HwsiPacerTelemetry {
@@ -69,9 +77,24 @@ typedef struct HwsiPacerTelemetry {
     uint64_t displayed_frames;
     uint64_t dropped_frames;
     uint64_t backoff_events;
+    /* Frames whose pipeline compile time was excluded as a controller outlier. */
+    uint64_t compile_stall_frames;
+    /* Cumulative reported pipeline compile time in nanoseconds. */
+    uint64_t total_pipeline_compile_ns;
+    /* Integral vblank count selected for the next quantized frame interval (0 when bypassed). */
+    uint32_t last_quantized_vblanks;
+    uint32_t _reserved_pad;
 } HwsiPacerTelemetry;
 
+/* The legacy symbol initializes only the v1 prefix. Source callers use the
+ * current layout by default. Sized calls below the v1 minimum do nothing. */
 HWSI_API void hwsi_pacer_default_config(HwsiPacerConfig *out_cfg);
+HWSI_API void hwsi_pacer_default_config_sized(HwsiPacerConfig *out_cfg, uint32_t struct_size);
+#ifndef HWSI_PACER_NO_DEFAULT_CONFIG_MACRO
+#define hwsi_pacer_default_config(out_cfg) \
+    hwsi_pacer_default_config_sized((out_cfg), (uint32_t)sizeof(HwsiPacerConfig))
+#endif
+
 HWSI_API HwsiResult hwsi_pacer_create(const HwsiPacerConfig *cfg, HwsiPacer **out_pacer);
 HWSI_API void hwsi_pacer_destroy(HwsiPacer *pacer);
 

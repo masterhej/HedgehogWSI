@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define HWSI_VERSION_MAJOR 0u
-#define HWSI_VERSION_MINOR 1u
+#define HWSI_VERSION_MINOR 5u
 #define HWSI_VERSION_PATCH 0u
 
 #if defined(_WIN32)

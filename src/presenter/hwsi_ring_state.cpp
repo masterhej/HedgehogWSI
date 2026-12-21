@@ -17,16 +17,6 @@ std::chrono::nanoseconds bounded_ns(std::uint64_t timeout_ns) {
     return std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(timeout_ns));
 }
 
-bool incoming_lost_to_newer_ready(const RingState::SlotInfo *latest, std::uint64_t present_id) {
-    if (latest == nullptr || present_id == 0u || latest->present_id == 0u) {
-        return false;
-    }
-    if (latest->state != RingState::SlotState::ReadyLatest) {
-        return false;
-    }
-    return present_id <= latest->present_id;
-}
-
 bool valid_slot_index(std::uint32_t slot_index, std::size_t slot_count) {
     return slot_index < slot_count;
 }
@@ -173,11 +163,7 @@ HwsiResult RingState::markRenderCompleted(std::uint32_t slot_index,
         return HWSI_ERROR_CANCELLED;
     }
 
-    const SlotInfo *latest_info = nullptr;
-    if (latest_slot_ >= 0) {
-        latest_info = &slots_[static_cast<std::size_t>(latest_slot_)];
-    }
-    if (incoming_lost_to_newer_ready(latest_info, present_id)) {
+    if (present_id != 0u && present_id <= highest_accepted_present_id_) {
         pushReceiptLocked(make_retirement_receipt(present_id, generation));
         ++stats_.frames_superseded;
         release_slot(slot);
@@ -200,6 +186,7 @@ HwsiResult RingState::markRenderCompleted(std::uint32_t slot_index,
         latest_slot_ = -1;
     }
 
+    highest_accepted_present_id_ = std::max(highest_accepted_present_id_, present_id);
     slot.state = SlotState::ReadyLatest;
     latest_slot_ = static_cast<int>(slot_index);
     cv_presenter_.notify_one();
@@ -261,22 +248,47 @@ void RingState::finishPresenting(std::uint32_t slot_index,
                                  std::uint64_t present_gpu_ns,
                                  bool was_dropped) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (releasePresentingSlotLocked(slot_index, generation, present_id)) {
+        recordPresentReceiptLocked(generation, present_id, presented_time_ns, acquire_wait_ns,
+                                   present_gpu_ns, was_dropped);
+    }
+}
+
+bool RingState::releasePresentingSlot(std::uint32_t slot_index, std::uint64_t generation,
+                                      std::uint64_t present_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return releasePresentingSlotLocked(slot_index, generation, present_id);
+}
+
+bool RingState::releasePresentingSlotLocked(std::uint32_t slot_index, std::uint64_t generation,
+                                            std::uint64_t present_id) {
     if (!valid_slot_index(slot_index, slots_.size())) {
-        return;
+        return false;
     }
     SlotInfo &slot = slots_[slot_index];
-    if (slot.state != SlotState::Presenting) {
-        return;
+    if (slot.state != SlotState::Presenting || slot.generation != generation || slot.present_id != present_id) {
+        return false;
     }
-    if (slot.generation != generation || slot.present_id != present_id) {
-        return;
-    }
+    release_slot(slot);
+    cv_producer_.notify_one();
+    cv_drain_.notify_all();
+    return true;
+}
+
+void RingState::recordPresentReceipt(std::uint64_t generation, std::uint64_t present_id,
+                                     std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
+                                     std::uint64_t present_gpu_ns, bool was_dropped) {
+    std::lock_guard<std::mutex> lock(mu_);
+    recordPresentReceiptLocked(generation, present_id, presented_time_ns, acquire_wait_ns,
+                               present_gpu_ns, was_dropped);
+}
+
+void RingState::recordPresentReceiptLocked(std::uint64_t generation, std::uint64_t present_id,
+                                           std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
+                                           std::uint64_t present_gpu_ns, bool was_dropped) {
     if (generation != generation_) {
-        pushReceiptLocked(make_retirement_receipt(slot.present_id, slot.generation));
+        pushReceiptLocked(make_retirement_receipt(present_id, generation));
         ++stats_.frames_superseded;
-        release_slot(slot);
-        cv_producer_.notify_one();
-        cv_drain_.notify_all();
         return;
     }
 
@@ -297,9 +309,6 @@ void RingState::finishPresenting(std::uint32_t slot_index,
     } else {
         ++stats_.frames_presented;
     }
-    release_slot(slot);
-    cv_producer_.notify_one();
-    cv_drain_.notify_all();
 }
 
 void RingState::recordNilDrawable(std::uint64_t acquire_wait_ns) {
@@ -311,6 +320,7 @@ void RingState::recordNilDrawable(std::uint64_t acquire_wait_ns) {
 std::uint64_t RingState::resize(std::uint32_t width, std::uint32_t height) {
     std::lock_guard<std::mutex> lock(mu_);
     ++generation_;
+    highest_accepted_present_id_ = 0u;
     width_ = width;
     height_ = height;
     stats_.generation = generation_;

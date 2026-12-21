@@ -154,6 +154,174 @@ std::string resolve_library(const std::string &manifest, const std::string &libr
 
 using NegotiateFn = VkResult(VKAPI_PTR *)(VkNegotiateLayerInterface *);
 
+namespace mock_driver {
+
+// Related dispatchable handles share their first word (the dispatch key).
+void *instance_key = nullptr;
+void *device_key = nullptr;
+VkGraphicsPipelineCreateInfo graphics_info{};
+VkComputePipelineCreateInfo compute_info{};
+VkAllocationCallbacks callbacks{};
+VkPipeline output{};
+VkResult pipeline_result = VK_SUCCESS;
+
+VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *, const VkAllocationCallbacks *,
+                                              VkInstance *out) {
+    *out = reinterpret_cast<VkInstance>(&instance_key);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice, const VkDeviceCreateInfo *,
+                                            const VkAllocationCallbacks *, VkDevice *out) {
+    *out = reinterpret_cast<VkDevice>(&device_key);
+    return VK_SUCCESS;
+}
+
+template <typename Handle>
+VKAPI_ATTR void VKAPI_CALL destroy(Handle, const VkAllocationCallbacks *) {}
+
+VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *) {
+    return VK_SUCCESS;
+}
+
+template <typename Info, Info *Expected>
+VKAPI_ATTR VkResult VKAPI_CALL create_pipelines(VkDevice device, VkPipelineCache cache, std::uint32_t count,
+                                               const Info *infos, const VkAllocationCallbacks *allocator,
+                                               VkPipeline *out) {
+    CHECK(device == reinterpret_cast<VkDevice>(&device_key));
+    CHECK(cache == VK_NULL_HANDLE);
+    CHECK(count == 1);
+    CHECK(infos == Expected);
+    CHECK(allocator == &callbacks);
+    CHECK(out == &output);
+    hwsi_sleep_until_ns(hwsi_now_ns() + 12000000);
+    return pipeline_result;
+}
+
+// Required dispatch slots that the pipeline test never calls.
+VKAPI_ATTR void VKAPI_CALL unused() {
+    CHECK(false);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instance_proc(VkInstance, const char *name) {
+    if (std::strcmp(name, "vkCreateInstance") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(create_instance);
+    }
+    if (std::strcmp(name, "vkCreateDevice") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(create_device);
+    }
+    if (std::strcmp(name, "vkDestroyInstance") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(&destroy<VkInstance>);
+    }
+    return std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0 ? unused : nullptr;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice, const char *name) {
+    if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(&create_pipelines<VkGraphicsPipelineCreateInfo, &graphics_info>);
+    }
+    if (std::strcmp(name, "vkCreateComputePipelines") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(&create_pipelines<VkComputePipelineCreateInfo, &compute_info>);
+    }
+    if (std::strcmp(name, "vkQueuePresentKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(present);
+    }
+    if (std::strcmp(name, "vkDestroyDevice") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(&destroy<VkDevice>);
+    }
+    if (std::strcmp(name, "vkGetDeviceQueue") == 0 || std::strcmp(name, "vkQueueSubmit") == 0) {
+        return unused;
+    }
+    return nullptr;
+}
+
+VkInstance make_instance(PFN_vkGetInstanceProcAddr gipa) {
+    VkLayerInstanceLink link{};
+    link.pfnNextGetInstanceProcAddr = instance_proc;
+    VkLayerInstanceCreateInfo chain{};
+    chain.sType = VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO;
+    chain.function = VK_LAYER_LINK_INFO;
+    chain.u.pLayerInfo = &link;
+    VkInstanceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    info.pNext = &chain;
+    VkInstance instance = VK_NULL_HANDLE;
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    CHECK(create && create(&info, nullptr, &instance) == VK_SUCCESS);
+    return instance;
+}
+
+VkDevice make_device(PFN_vkGetInstanceProcAddr gipa, VkInstance instance) {
+    VkLayerDeviceLink link{};
+    link.pfnNextGetInstanceProcAddr = instance_proc;
+    link.pfnNextGetDeviceProcAddr = device_proc;
+    VkLayerDeviceCreateInfo chain{};
+    chain.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO;
+    chain.function = VK_LAYER_LINK_INFO;
+    chain.u.pLayerInfo = &link;
+    VkDeviceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    info.pNext = &chain;
+    VkDevice device = VK_NULL_HANDLE;
+    auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(instance, "vkCreateDevice"));
+    CHECK(create && create(reinterpret_cast<VkPhysicalDevice>(instance), &info, nullptr, &device) == VK_SUCCESS);
+    return device;
+}
+
+void exercise_pipelines(VkInstance instance, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
+                        PFN_vkGetDeviceProcAddr gdpa) {
+    auto graphics = gdpa(device, "vkCreateGraphicsPipelines");
+    auto compute = gdpa(device, "vkCreateComputePipelines");
+    auto submit_present = reinterpret_cast<PFN_vkQueuePresentKHR>(gdpa(device, "vkQueuePresentKHR"));
+    CHECK(graphics == gipa(instance, "vkCreateGraphicsPipelines"));
+    CHECK(compute == gipa(instance, "vkCreateComputePipelines"));
+    CHECK(graphics && compute && submit_present);
+    if (!graphics || !compute || !submit_present) {
+        return;
+    }
+    VkPresentInfoKHR info{};
+    info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    auto queue = reinterpret_cast<VkQueue>(device);
+    pipeline_result = VK_SUCCESS;
+    CHECK(reinterpret_cast<PFN_vkCreateGraphicsPipelines>(graphics)(
+              device, VK_NULL_HANDLE, 1, &graphics_info, &callbacks, &output) == VK_SUCCESS);
+    CHECK(submit_present(queue, &info) == VK_SUCCESS);
+    auto create = reinterpret_cast<PFN_vkCreateComputePipelines>(compute);
+    for (VkResult result : {VK_INCOMPLETE, VK_PIPELINE_COMPILE_REQUIRED, VK_ERROR_DEVICE_LOST}) {
+        pipeline_result = result;
+        CHECK(create(device, VK_NULL_HANDLE, 1, &compute_info, &callbacks, &output) == result);
+        CHECK(submit_present(queue, &info) == VK_SUCCESS);
+    }
+}
+
+void test_pipeline_dispatch(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    const char *path = "hwsi_layer_pipeline_telemetry.json";
+    EnvGuard telemetry("HEDGEHOGWSI_LAYER_TELEMETRY", path);
+    std::remove(path);
+    VkInstance instance = make_instance(gipa);
+    if (!instance) {
+        return;
+    }
+    VkDevice device = make_device(gipa, instance);
+    if (device) {
+        exercise_pipelines(instance, device, gipa, gdpa);
+        reinterpret_cast<PFN_vkDestroyDevice>(gdpa(device, "vkDestroyDevice"))(device, nullptr);
+        const auto json = read_file(path);
+        CHECK(json.find("\"compile_stall_frames\":3,") != std::string::npos);
+        const std::string key = "\"pipeline_compile_total_ns\":";
+        const auto pos = json.find(key);
+        CHECK(pos != std::string::npos);
+        if (pos != std::string::npos) {
+            const auto total = std::strtoull(json.c_str() + pos + key.size(), nullptr, 10);
+            CHECK(total >= 3 * 12000000ULL);
+        }
+        std::remove(path);
+    }
+    reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"))(instance, nullptr);
+}
+
+} // namespace mock_driver
+
 void check_negotiate_symbols(void *library) {
     auto *negotiate = reinterpret_cast<NegotiateFn>(dlsym(library, "hwsi_layer_NegotiateLoaderLayerInterfaceVersion"));
     auto *gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library, "hwsi_layer_GetInstanceProcAddr"));
@@ -167,6 +335,8 @@ void check_negotiate_symbols(void *library) {
     if (negotiate == nullptr || gipa == nullptr || gdpa == nullptr) {
         return;
     }
+
+    mock_driver::test_pipeline_dispatch(gipa, gdpa);
 
     VkNegotiateLayerInterface negotiated{};
     negotiated.sType = LAYER_NEGOTIATE_INTERFACE_STRUCT;
@@ -376,6 +546,40 @@ void seed_fifo_stall(hwsi_layer::PacerSession &session) {
     session.note_acquire_wait_ns(14700000);
     session.note_submit_block_ns(14700000);
     session.note_present_block_ns(1000, true);
+}
+
+void test_pipeline_compile_feedback() {
+    hwsi_layer::PacerSession session;
+    seed_fifo_stall(session);
+    const auto delay = session.snapshot().current_delay_ns;
+    CHECK(delay > 0);
+    session.note_pipeline_compile_ns(6000000);
+    session.note_pipeline_compile_ns(7000000);
+    CHECK(session.snapshot().pipeline_compile_total_ns == 0);
+    session.note_present_block_ns(0, true);
+    const auto spike = session.snapshot();
+    CHECK(spike.fifo_frame_count == 2);
+    CHECK(spike.current_delay_ns == delay);
+    CHECK(spike.compile_stall_frames == 1);
+    CHECK(spike.pipeline_compile_total_ns == 13000000);
+    const auto json = hwsi_layer::format_telemetry_json(spike);
+    CHECK(json.find("\"compile_stall_frames\":1,") != std::string::npos);
+    CHECK(json.find("\"pipeline_compile_total_ns\":13000000") != std::string::npos);
+
+    session.note_present_block_ns(0, true);
+    const auto next = session.snapshot();
+    CHECK(next.current_delay_ns < delay);
+    CHECK(next.compile_stall_frames == 1);
+    CHECK(next.pipeline_compile_total_ns == spike.pipeline_compile_total_ns);
+
+    session.note_pipeline_compile_ns(50000000);
+    session.set_present_mode(VK_PRESENT_MODE_IMMEDIATE_KHR);
+    session.note_present_block_ns(0, false);
+    CHECK(session.snapshot().pipeline_compile_total_ns == 0);
+    session.note_pipeline_compile_ns(UINT64_MAX - 1);
+    session.note_pipeline_compile_ns(2);
+    session.note_present_block_ns(0, false);
+    CHECK(session.snapshot().pipeline_compile_total_ns == UINT64_MAX);
 }
 
 void test_antilag_input_stage_paces() {
@@ -751,6 +955,7 @@ int main() {
     test_present_mode_tracking();
     test_timing_percentiles();
     test_present_block_feeds_pacer();
+    test_pipeline_compile_feedback();
     test_anti_lag_registry_values();
     test_multi_submit_max_and_post_present_reset();
     test_ring_total_count_is_unbounded();

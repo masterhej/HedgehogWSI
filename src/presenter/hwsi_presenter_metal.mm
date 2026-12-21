@@ -6,6 +6,7 @@
 // samples private intermediate textures with a fullscreen triangle so
 // CAMetalLayer.framebufferOnly can stay YES.
 
+#include "hedgehogwsi/hwsi_input.h"
 #include "hedgehogwsi/hwsi_presenter.h"
 #include "presenter/hwsi_ring_state.hpp"
 
@@ -14,6 +15,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <pthread/qos.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -60,6 +62,7 @@ struct HwsiPresenter {
     std::mutex waitMu;
     std::shared_ptr<RingState> ring;
     std::thread worker;
+    std::atomic<HwsiResult> workerQosResult{HWSI_ERROR_INVALID_STATE};
     MTLPixelFormat mtlFormat = MTLPixelFormatBGRA8Unorm;
     bool telemetry = true;
     bool savedDisplaySyncValid = false;
@@ -454,18 +457,22 @@ static bool EncodeFullscreen(id<MTLCommandBuffer> command_buffer, id<MTLRenderPi
     return true;
 }
 
-static void AddPresentedReceipt(const std::shared_ptr<RingState> &ring, id<MTLCommandBuffer> command_buffer,
+static void AddPresentedReceipt(std::shared_ptr<RingState> ring, id<MTLCommandBuffer> command_buffer,
                                 id<CAMetalDrawable> drawable, RingState::ClaimedFrame frame,
-                                uint64_t acquire_ns, bool telemetry) {
+                                uint64_t acquire_ns, bool telemetry,
+                                std::shared_ptr<std::atomic<bool>> receipt_emitted) {
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+        if (receipt_emitted->exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
         const bool dropped = presented.presentedTime == 0.0;
         uint64_t presented_ns = 0;
         if (!dropped) {
             presented_ns = SteadyNsFromMediaTime(presented.presentedTime);
         }
         const uint64_t gpu_ns = telemetry ? GpuDurationNs(command_buffer) : 0ull;
-        ring->finishPresenting(frame.slot_index, frame.generation, frame.present_id,
-                               presented_ns, acquire_ns, gpu_ns, dropped);
+        ring->recordPresentReceipt(frame.generation, frame.present_id, presented_ns,
+                                   acquire_ns, gpu_ns, dropped);
     }];
 }
 
@@ -483,7 +490,16 @@ static bool CommitPresent(HwsiPresenter *presenter, id<CAMetalDrawable> drawable
     if (!EncodeFullscreen(command_buffer, presenter->pipeline, source, drawable)) {
         return false;
     }
-    AddPresentedReceipt(presenter->ring, command_buffer, drawable, frame, acquire_ns, presenter->telemetry);
+    const auto ring = presenter->ring;
+    const auto receipt_emitted = std::make_shared<std::atomic<bool>>(false);
+    AddPresentedReceipt(ring, command_buffer, drawable, frame, acquire_ns, presenter->telemetry, receipt_emitted);
+    [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        ring->releasePresentingSlot(frame.slot_index, frame.generation, frame.present_id);
+        if (completed.status != MTLCommandBufferStatusCompleted &&
+            !receipt_emitted->exchange(true, std::memory_order_acq_rel)) {
+            ring->recordPresentReceipt(frame.generation, frame.present_id, 0, acquire_ns, 0, true);
+        }
+    }];
     [command_buffer presentDrawable:drawable];
     [command_buffer commit];
     return true;
@@ -537,7 +553,7 @@ static void PumpOnce(HwsiPresenter *presenter) {
 }
 
 static void PresenterMain(HwsiPresenter *presenter) {
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    presenter->workerQosResult.store(hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_PRESENTER_WORKER));
     while (!presenter->ring->isShuttingDown()) {
         @autoreleasepool {
             PumpOnce(presenter);

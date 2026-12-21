@@ -67,7 +67,13 @@ HWSI_API HwsiResult hwsi_input_poll_gcmouse(HwsiInput *input, HwsiRawMouseSample
 /* Returns the active effective mouse mode (resolving HWSI_MOUSE_MODE_AUTO). */
 HWSI_API HwsiMouseMode hwsi_input_active_mode(const HwsiInput *input);
 
-/* Opt-in QoS for library/app-owned threads (never silently applied to arbitrary threads). */
+/* Opt-in QoS for library/app-owned threads (never silently applied to arbitrary threads).
+ * Returns HWSI_OK when the role's QoS class is applied. Returns HWSI_SUBOPTIMAL when
+ * pthread_set_qos_class_self_np() reports EPERM because the thread is excluded from
+ * Darwin QoS by a legacy POSIX or Mach scheduling policy; EPERM is latched thread-locally,
+ * so later valid-role calls return HWSI_SUBOPTIMAL without repeating the failing syscall.
+ * Unknown roles return HWSI_ERROR_INVALID_ARGUMENT before the latch is consulted.
+ * Any other QoS failure returns HWSI_ERROR_UNSUPPORTED. */
 HWSI_API HwsiResult hwsi_qos_set_current_thread(HwsiThreadRole role);
 
 /* Focus-scoped NSActivityUserInitiated | NSActivityLatencyCritical token.

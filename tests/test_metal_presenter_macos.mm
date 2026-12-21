@@ -247,6 +247,45 @@ static void TestAcquireNotifyResizeDrain(id<MTLDevice> device) {
     hwsi_presenter_destroy(presenter);
 }
 
+static void TestOffscreenRapidSubmissionDrain(id<MTLDevice> device) {
+    CAMetalLayer *layer = MakeTestLayer(device);
+    HwsiPresenterConfig cfg = MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC,
+                                      HWSI_PIXEL_FORMAT_BGRA8_UNORM);
+    HwsiPresenter *presenter = nullptr;
+    CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_OK);
+    if (!presenter) {
+        return;
+    }
+
+    // Initialize every texture once so the burst needs no producer-side GPU waits.
+    HwsiPresenterSlot slots[4]{};
+    for (auto &slot : slots) {
+        CHECK(hwsi_presenter_acquire_slot(presenter, 0, &slot) == HWSI_OK);
+        CHECK(ClearTexture(device, (__bridge id<MTLTexture>)slot.mtl_texture, nil, 0, true));
+    }
+    uint64_t id_value = 0;
+    for (const auto &slot : slots) {
+        CHECK(hwsi_presenter_notify_slot_ready(presenter, slot.slot_index, slot.generation, ++id_value) == HWSI_OK);
+    }
+    while (id_value < 64ull) {
+        HwsiPresenterSlot slot{};
+        const auto result = hwsi_presenter_acquire_slot(presenter, 1000000000ull, &slot);
+        CHECK(result == HWSI_OK);
+        if (result != HWSI_OK) {
+            break;
+        }
+        CHECK(hwsi_presenter_notify_slot_ready(presenter, slot.slot_index, slot.generation, ++id_value) == HWSI_OK);
+    }
+    // An unattached layer may never report scanout. GPU completion must suffice.
+    CHECK(hwsi_presenter_drain(presenter, 2000000000ull) == HWSI_OK);
+    HwsiPresenterStats stats{};
+    stats.struct_size = sizeof(stats);
+    CHECK(hwsi_presenter_get_stats(presenter, &stats) == HWSI_OK);
+    CHECK(stats.frames_submitted == 64ull);
+    CHECK(stats.frames_superseded < stats.frames_submitted);
+    hwsi_presenter_destroy(presenter);
+}
+
 static void CheckSupersededReceipt(const HwsiPresentReceipt *receipts, uint32_t count,
                                    uint64_t present_id, uint64_t generation) {
     uint32_t matches = 0;
@@ -381,6 +420,7 @@ int main() {
         TestAllFormats(device);
         TestDrawableCountAndSyncRestore(device);
         TestAcquireNotifyResizeDrain(device);
+        TestOffscreenRapidSubmissionDrain(device);
         TestSharedEventResizeNotify(device);
         if (g_fails != 0) {
             std::fprintf(stderr, "%d presenter failure(s)\n", g_fails);

@@ -60,8 +60,8 @@ That happens inside macOS's window compositor (**Core Animation** / `CAMetalLaye
    - **MoltenVK, Mesa KosmicKrisp, Google ANGLE Metal, DXMT & `libhedgehog`:** bounded mutex/condvar **asynchronous latest-completed-frame Metal presenter** using a private texture ring and dedicated presenter thread.
    - **Mesa Zink WGL:** wires `wglSwapIntervalEXT(0)` cleanly into kopper `VK_PRESENT_MODE_IMMEDIATE_KHR` (and `>= 1` into `FIFO`) so Windows OpenGL x64 and 32-bit WoW64 games unlock directly onto HedgehogWSI KosmicKrisp without Mesa's legacy CPU sleep hack.
    - **`mtld3d` (DirectX 8 / 9 / 9Ex):** **zero-copy single-queue latest-frame supersession + post-`nextDrawable` late-latch** (`present.immediateLatest = true`), requiring **0 new threads, 0 new `MTLCommandQueue`s, 0 extra VRAM rings, and 0 steady-state per-frame blits**.
-3. **How HedgehogWSI Fixes VSync ON (`FIFO`):** HedgehogWSI **never breaks VSync** or silently drops `FIFO` frames. Its **Just-In-Time (JIT) Frame Pacer** learns your display cadence and sleeps *before* input sampling, cutting post-input wait by **-66.8% to -72.2%** at locked `120.0 FPS`.
-4. **Raw Mouse Input & Scheduling:** Includes capture-scoped uncoalesced macOS mouse input (`CGEvent` / `GCMouse` with scroll-wheel protection) and `QOS_CLASS_USER_INTERACTIVE` / `NSActivityLatencyCritical` scheduling helpers.
+3. **How HedgehogWSI Fixes VSync ON (`FIFO`):** HedgehogWSI **never breaks VSync** or silently drops `FIFO` frames. Its **Just-In-Time (JIT) Frame Pacer** (`v0.5.0`) includes a clean-room integer Bresenham fractional-refresh quantizer (exact `2,2,3,2,3` cadence on 60/144 Hz and `<1` vblank drift on 59.94/60 Hz), drift-free `min_frame_interval_ms` FPS capping, and `pipeline_compile_ns` outlier immunity (fed automatically by the Vulkan layer's `vkCreateGraphicsPipelines` / `vkCreateComputePipelines` timing hooks), cutting post-input wait by **-66.8% to -72.2%** at locked `120.0 FPS`.
+4. **Raw Mouse Input & Scheduling:** Includes capture-scoped uncoalesced macOS mouse input (`CGEvent` / `GCMouse` with scroll-wheel protection), decoupled GPU-completion slot recycling with monotonic `present_id` high-water tracking, and `QOS_CLASS_USER_INTERACTIVE` (with thread-local `EPERM` fallback latching) / `NSActivityLatencyCritical` scheduling helpers.
 
 > **100% Opt-In by Default:** Every single patch in HedgehogWSI defaults to **OFF** (`0` / `false`). Identical-binary controls with the feature disabled match stock drivers within `<0.1%`, and all VSync (`FIFO` / `SyncInterval >= 1`), `present.maxFps`, and `present.clock` modes stay strictly untouched.
 
@@ -75,9 +75,9 @@ Pick the row that matches your game and runtime:
 | --- | --- | --- | --- | --- |
 | **DirectX 8 / 9 / 9Ex** *(32-bit & 64-bit, legacy `Reset()` works!)* | **Mach9 v0.8.0+** or **CrossOver Preview arm64** | [`upstream/mtld3d/`](upstream/mtld3d/README.md) (`mtld3d` v0.19.1) | `present.immediateLatest = true` | `119.9 -> 8,594 FPS` (**71.7x**) |
 | **DirectX 9 / 9Ex** *(32-bit WoW64 & 64-bit, zero extra PE DLLs)* | **CrossOver 26.3** *(Intel/Rosetta `x86_64` bottles)* | [`apply_crossover.sh --backend moltenvk --dx9`](tools/crossover/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `119.1 -> 5,307 FPS` (**44.6x**) |
-| **DirectX 10 / 11** *(native Metal accuracy, HDR10/EDR, MetalFX)* | **CrossOver 26.3+** *(x64 & 32-bit WoW64)* | [`upstream/dxmt/`](upstream/dxmt/README.md) (`--backend dxmt-async`) | `DXMT_ASYNC_PRESENT=1` | `119.9 -> 1,794 FPS` (**15.0x**) |
+| **DirectX 10 / 11 / 12** *(Metal 4 & Metal 3 + NVIDIA Reflex telemetry & pacing)* | **Wine 12 ARM64X** ([`dttdrv/mullion`](upstream/mullion/README.md)) | [`upstream/mullion/`](upstream/mullion/README.md) (5-PR upstream stack) | `MULLION_ASYNC_PRESENT=1` / `MULLION_REFLEX_PACING=1` | D3D11 `119.6 -> 6,328 FPS` (**52.9x**); D3D12 M4 `119.0 -> 2,608 FPS` (**21.9x**), `perf_probe` **32.4x** |
+| **DirectX 10 / 11** *(CrossOver 26.3 frozen v0.72 ABI, HDR10/EDR, MetalFX)* | **CrossOver 26.3+** *(x64 & 32-bit WoW64)* | [`upstream/dxmt/`](upstream/dxmt/README.md) (`--backend dxmt-async`) | `DXMT_ASYNC_PRESENT=1` | `119.9 -> 1,794 FPS` (**15.0x**) |
 | **DirectX 10 / 11** *(maximum uncapped FPS via Vulkan)* | **CrossOver 26.3+** *(x64)* | [`apply_crossover.sh --backend dxvk`](tools/crossover/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `119.0 -> 3,380 FPS` (**28.4x**) |
-| **DirectX 12** *(forward-looking source patch)* | Upstream DXMT HEAD (`f9bff57`) | [`upstream/dxmt/patches/head/`](upstream/dxmt/README.md) | `DXMT_ASYNC_PRESENT=1` | Patch series *(no live DX12 claim)* |
 | **Windows Vulkan** | **CrossOver 26.3+** | [`apply_crossover.sh --backend moltenvk`](tools/crossover/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `119.5 -> 7,883 FPS` (**66.0x**) |
 | **Native macOS Vulkan** *(Metal 4, highest 1% lows)* | Apple Silicon **macOS 26+** | [`upstream/kosmickrisp/`](upstream/kosmickrisp/README.md) | `MESA_VK_WSI_METAL_DECOUPLED=true` | `120 -> 2,785 FPS` (**23.2x**) |
 | **Native macOS Vulkan** *(universal Metal 3, macOS 13+)* | Apple Silicon **macOS 13+** | [`upstream/moltenvk/`](upstream/moltenvk/README.md) | `MVK_CONFIG_DECOUPLED_PRESENTATION=1` | `120 -> 3,173 FPS` (**26.4x**) |
@@ -122,7 +122,8 @@ Every chart and table below comes directly from live **Apple M4 Mac mini** hardw
 | **DirectX 10/11** via Patched DXMT v0.72 Async | x64 default `lat=3` `119.94 -> 757.21 FPS` (**6.31x**); `lat=8` `1,794.48 FPS` (**14.96x**); HDR `rgb10a2` `764.26 FPS`; FP16 `rgba16f` `620.88 FPS`; x86 WoW64 `461.91 FPS` (**3.86x**) | Zero new `winemetal` exports; `46/46` serial checks, `6/6` resizes, mode switch passed; `SyncInterval=1` untouched (`119.28 FPS`) |
 | **DirectX 10/11** via DXVK-macOS + MoltenVK 1.4.3 | `119.0 -> 3,380.4 FPS` (**28.4x**, 1% low `1,162.4`, `Present` `0.291 ms`) | `SyncInterval=1` FIFO untouched (`119.3 FPS`) |
 | **Native Windows Vulkan** via MoltenVK 1.4.3 | `119.5 -> 5,913.7 FPS` (`SingleQueue`) / **`7,883.0 FPS`** (`MTLEvent`, **66.0x**) | `bgra8`, `bgra8_srgb`, `rgb10a2` verified; FIFO untouched (`119.8 FPS`) |
-| **DirectX 12** via DXMT HEAD (`f9bff57`) | Shared D3D11 + D3D12 `AsyncMetalPresenter` patch series | Source patch only; no live D3D12 performance number is claimed |
+| **DirectX 10/11/12 & NVIDIA Reflex** via [`dttdrv/mullion`](upstream/mullion/README.md) (5-PR ARM64X stack, Wine 12) | D3D11 `119.64 -> 6,327.96 FPS` (**52.9x**, `632/632` serials); D3D12 Metal 4 `118.96 -> 2,608.42 FPS` (**21.9x**, waitable `2,698.57 FPS`, `d3d12_perf_probe` `8.32 -> 0.26 ms` **32.4x**); D3D12 Metal 3 `119.73 -> 2,580.09 FPS` (**21.6x**, `d3d12_perf_probe` **33.2x**); Reflex `NvAPI_D3D_Sleep` `8.333 ms` median (`0 us` median error) | Zero `winemetal` or shader changes; 100% pass under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`; `SyncInterval>=1` & Frame Generation bypass intact |
+| **DirectX 12** via archived DXMT HEAD (`f9bff57`) | Superseded by the `dttdrv/mullion` 5-PR stack above | Archived patch only; v0.72 remains frozen for CrossOver 26.3 |
 
 </details>
 
@@ -341,13 +342,14 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 | `src/layer/` | **`VK_LAYER_HEDGEHOG_macos_latency`** explicit Vulkan layer for per-stage stall attribution (`acquire` / `submit` / `present`), closed-loop pacing, and optional `VK_AMD_anti_lag` pre-input sleep. |
 | `bench/` | **`hedgehogwsi-bench`** standalone Vulkan + SDL3 WSI benchmark and confounder sweep with JSON telemetry. |
 | `upstream/mtld3d/` | Opt-in zero-copy single-queue latest-frame presenter `git format-patch` for `athei/mtld3d` v0.19.1 (`19efe9c`, D3D8/D3D9/D3D9Ex on arm64 Wine) plus a reproducible macOS `PROD=1 bundle` build script. |
-| `upstream/dxmt/` | Audited `git format-patch` series for DXMT v0.72 (`3d8d2aa`, CrossOver 26.3 ABI) and HEAD (`f9bff57`, D3D11 + D3D12), plus a reproducible x64/x32 PE build script. |
+| `upstream/mullion/` | MIT architecture & Apple M4 verification guide for the 5-PR `dttdrv/mullion` stack (Direct3D 10/11/12 Metal 3 & Metal 4 async presentation + NVIDIA Reflex 64-frame telemetry & pre-input pacing; zero LGPL code bundled). |
+| `upstream/dxmt/` | Audited `git format-patch` series for DXMT v0.72 (`3d8d2aa`, frozen CrossOver 26.3 ABI) and archived HEAD (`f9bff57`, superseded by `dttdrv/mullion`), plus a reproducible x64/x32 PE build script. |
 | `upstream/moltenvk/` | Audited 2-commit `git format-patch` series against MoltenVK `5189f8de86` ([PR #2960](https://github.com/KhronosGroup/MoltenVK/pull/2960), [PR #2961](https://github.com/KhronosGroup/MoltenVK/pull/2961)) and `arm64`/`x86_64`/`universal` build script. |
 | `upstream/kosmickrisp/` | Audited 3-commit bisectable `git format-patch` series against Mesa `cad5ef5553` (`MESA_VK_WSI_METAL_DECOUPLED=true` + zero-blit `MTLSharedEvent` handoff), RFC, and arm64 build script. |
 | `upstream/angle/` | Opt-in asynchronous latest-completed-frame Metal presenter `git format-patch` for Google ANGLE `dd43f14fc4a2` (`ANGLE_METAL_ASYNC_PRESENT=1`) and standalone zero-`depot_tools` macOS builder. |
 | `upstream/zink/` | Mesa Zink WGL swap-interval `git format-patch` against Mesa `cad5ef5553` and reproducible macOS `llvm-mingw` cross-builder for `x64` & `x32` `opengl32.dll` + `libgallium_wgl.dll`. |
 | `upstream/sdl3/` | DCO-signed `git format-patch` series against SDL3 `9a8de4a` (capture-scoped mouse coalescing, `CGEvent` raw relative deltas, opt-in `QOS_CLASS_USER_INTERACTIVE`). |
-| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone Windows x64/x86 D3D9/D3D11/Vulkan benchmarks. |
+| `tests/`, `tools/` | Unit/integration test suite (`ctest`), Apple M4 WSI torture harness (`m4_wsi_torture.cpp`), CrossOver 26+ bottle helper (`tools/crossover/`), and standalone MIT Windows x64/x86 D3D9, D3D11, D3D12 (`tools/win_d3d12_bench.cpp`), and Vulkan benchmarks. |
 | `docs/`, `benchmarks/` | Architecture guide, benchmark methodology, upstream roadmap, standardized icon, summary infographic, vector charts, and full Apple M4 hardware reports. |
 
 ---
@@ -356,7 +358,8 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 
 - [`upstream/mtld3d/README.md`](upstream/mtld3d/README.md): `mtld3d` v0.19.1 zero-copy single-queue latest-frame presenter for D3D8/D3D9/D3D9Ex on Mach9 & CrossOver Preview arm64, build guide, and 18-case M4 benchmarks
 - [`tools/crossover/README.md`](tools/crossover/README.md): Non-destructive CrossOver 26+ bottle integration (`moltenvk`, `dxvk`, `dxmt-async`), registry overrides, and M4 CrossOver A/B results
-- [`upstream/dxmt/README.md`](upstream/dxmt/README.md): DXMT v0.72 and HEAD asynchronous latest-completed-frame presenter patches, reproducible build, and D3D10/11 verification
+- [`upstream/mullion/README.md`](upstream/mullion/README.md): `dttdrv/mullion` 5-PR upstream stack for Direct3D 10/11/12 (Metal 4 & Metal 3) async presentation and NVIDIA Reflex telemetry & pacing, plus live Apple M4 D3D11/D3D12/Reflex benchmarks
+- [`upstream/dxmt/README.md`](upstream/dxmt/README.md): DXMT v0.72 (frozen CrossOver 26.3 ABI) and archived HEAD patches, reproducible build, and D3D10/11 verification
 - [`upstream/moltenvk/README.md`](upstream/moltenvk/README.md): MoltenVK decoupled Metal presenter, universal build, and upstream PR details
 - [`upstream/kosmickrisp/README.md`](upstream/kosmickrisp/README.md) & [`RFC_DECOUPLED_METAL_WSI.md`](upstream/kosmickrisp/RFC_DECOUPLED_METAL_WSI.md): Mesa KosmicKrisp Metal 4 WSI patch series and architecture RFC
 - [`upstream/angle/README.md`](upstream/angle/README.md): Google ANGLE Metal asynchronous latest-frame presenter (`OpenGL ES 3.0`), zero-`depot_tools` macOS build, and M4 benchmarks

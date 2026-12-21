@@ -51,3 +51,18 @@ Pinned base verified locally: `libsdl-org/SDL` `main` @ `9a8de4a` (SDL 3.6-dev, 
    - Adds opt-in `SDL_HINT_MAC_RELATIVE_MOUSE_CGEVENT_DELTAS` reading integer `kCGMouseEventDeltaX/Y` directly from SDL's owned `NSEvent` in `SDL_cocoamouse.m` (zero `CGEventTap`, zero Input Monitoring permission prompts).
 3. **`0003-macos-add-opt-in-interactive-qos-hint.patch`**
    - Adds opt-in `SDL_HINT_MAC_THREAD_QOS_INTERACTIVE` so SDL-created high-priority threads request `QOS_CLASS_USER_INTERACTIVE` on Darwin without mutating arbitrary application threads.
+
+---
+
+## 4. dttdrv / Mullion (`upstream/mullion/`)
+
+Pinned base verified locally: `dttdrv/mullion` `main` @ `4d35122a43558b886f0f1cd1afcaf8e724bad662` (Direct3D 10/11/12 on Apple Silicon Metal 3 & Metal 4). See [upstream/mullion/README.md](../upstream/mullion/README.md).
+
+> **License & Upstream Policy:** Mullion is LGPL-2.1-or-later while HedgehogWSI is MIT. No LGPL Mullion source code, patches, or DLLs are bundled in HedgehogWSI; the 5-PR stack is maintained cleanly inside a separate Mullion checkout for human RFC discussion and upstream PR submission per Mullion's `CONTRIBUTING.md`. The archived `upstream/dxmt/patches/head/` patch is superseded by this Mullion stack, while `upstream/dxmt/patches/v0.72/` remains frozen for CrossOver 26.3 compatibility.
+
+### 5-PR Stacked Series (Zero `winemetal` or Metal Shader Changes)
+1. **PR 1: Presenter target extraction & D3D12 drawable profiling** (`Presenter::encodeCommandsToTarget<CommandBuffer>()` + `diag::profile` `"drawable"` spans + `d3d12_drawable_profile` test + break patch).
+2. **PR 2: Shared `AsyncPresentRing` & `AsyncPresenter` + D3D10/11 wiring** (opt-in `dxgi.asyncPresent = False` / `MULLION_ASYNC_PRESENT=1`, strictly `SyncInterval == 0`, verified `119.64 -> 6,327.96 FPS` / **52.9x** on Apple M4 with `632/632` verified pixel serials + `100,901` host checks + break patch).
+3. **PR 3: D3D12 Metal 3 & Metal 4 async presentation** (Metal 4 global residency registration, ordered `MTL4CommandQueue::signalEvent` under `mutex_commit_`, `ResizeBuffers1` multi-queue, MetalFX scaling, preserved `kPresentLatency = 3` semaphore release; verified on Apple M4: `win_d3d12_bench` Metal 4 `118.96 -> 2,608.42 FPS` **21.9x** / waitable `2,698.57 FPS`, Metal 3 `119.73 -> 2,580.09 FPS` **21.6x**; `d3d12_perf_probe present` Metal 4 `8.321 -> 0.257 ms` **32.4x** & Metal 3 `8.361 -> 0.252 ms` **33.2x**).
+4. **PR 4: NVIDIA Reflex 64-frame latency telemetry** (pure C++20 `ReflexState` core + plain POD/COM `IMTLReflexDevice` cross-DLL bridge with zero `libmullion` link in `nvapi64.dll`, real Metal 3/4 & D3D11 GPU completion timestamps via ordered feedback settlement, Frame Generation out-of-band queue isolation, host + Wine D3D11/D3D12 tests + break patch).
+5. **PR 5: Opt-in NVIDIA Reflex pre-input sleep pacing** (`dxgi.reflexPacing = False` / `MULLION_REFLEX_PACING=1`, 4-regime control law + wait-credit deduction + Frame Generation bypass + `CreateWaitableTimerExW(HIGH_RESOLUTION)` coarse wait + QPC spin tail strictly outside all locks; verified on Apple M4 at `8.333 ms` median with `0-1 us` median error across D3D11, D3D12 Metal 4, and D3D12 Metal 3).

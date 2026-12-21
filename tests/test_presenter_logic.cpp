@@ -1,5 +1,7 @@
 #include "presenter/hwsi_ring_state.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -393,6 +395,117 @@ void test_late_finish_does_not_release_reused_slot() {
     CHECK(ring.stats().frames_presented == 2u);
 }
 
+void check_completion_schedule(const std::array<unsigned, 4> &order, unsigned claim_mask) {
+    RingState ring(4, 8, 8);
+    AcquiredFrame frames[4]{};
+    for (unsigned i = 0; i < 4u; ++i) {
+        CHECK(acquire_frame(ring, 0, frames[i]));
+        CHECK(ring.markSubmitted(frames[i].slot_index, frames[i].generation, i + 1u) == HWSI_OK);
+    }
+
+    unsigned highest = 0;
+    std::uint64_t last_claim = 0;
+    bool claimed[5]{};
+    for (unsigned i = 0; i < 4u; ++i) {
+        const unsigned id = order[i];
+        const auto &frame = frames[id - 1];
+        CHECK(ring.markRenderCompleted(frame.slot_index, frame.generation, id) == HWSI_OK);
+        highest = std::max(highest, id);
+        if (i != 3u && !(claim_mask & (1u << i))) {
+            continue;
+        }
+        RingState::ClaimedFrame next{};
+        const bool ready = ring.claimFreshestReady(next);
+        CHECK(ready == (highest > last_claim));
+        if (ready) {
+            CHECK(next.present_id == highest);
+            CHECK(next.present_id > last_claim);
+            last_claim = next.present_id;
+            claimed[highest] = true;
+            ring.finishPresenting(next.slot_index, next.generation, next.present_id, 100, 0, 0, false);
+        }
+    }
+    CHECK(last_claim == 4u);
+    CHECK(ring.drain(0) == HWSI_OK);
+    std::array<HwsiPresentReceipt, 4> receipts{};
+    CHECK(ring.takeReceipts(receipts.data(), 4) == 4u);
+    CHECK(ring.takeReceipts(receipts.data(), 1) == 0u);
+    std::sort(receipts.begin(), receipts.end(), [](const auto &a, const auto &b) {
+        return a.present_id < b.present_id;
+    });
+    for (unsigned i = 0; i < 4u; ++i) {
+        CHECK(receipts[i].present_id == i + 1u);
+        CHECK(receipts[i].was_superseded == !claimed[i + 1u]);
+        CHECK(!receipts[i].was_dropped);
+    }
+}
+
+void test_all_completion_schedules() {
+    std::array<unsigned, 4> order{1, 2, 3, 4};
+    unsigned schedules = 0;
+    do {
+        // Each gap permits a claim. Always attempt a final claim after completion four.
+        for (unsigned mask = 0; mask < 8u; ++mask) {
+            check_completion_schedule(order, mask);
+            ++schedules;
+        }
+    } while (std::next_permutation(order.begin(), order.end()));
+    CHECK(schedules == 192u);
+}
+
+void test_slot_reuse_before_receipt() {
+    RingState ring(4, 8, 8);
+    AcquiredFrame frame{};
+    RingState::ClaimedFrame first{}, second{};
+    CHECK(produce_frame(ring, 1, frame));
+    CHECK(ring.claimFreshestReady(first));
+    CHECK(ring.releasePresentingSlot(first.slot_index, first.generation, 1));
+    CHECK(ring.drain(0) == HWSI_OK);
+    HwsiPresentReceipt receipts[2]{};
+    CHECK(ring.takeReceipts(receipts, 2) == 0u);
+    CHECK(acquire_frame(ring, 0, frame));
+    CHECK(frame.slot_index == first.slot_index);
+    CHECK(submit_and_complete(ring, frame, 2));
+    CHECK(ring.claimFreshestReady(second));
+    CHECK(!ring.releasePresentingSlot(first.slot_index, first.generation, 1));
+    ring.recordPresentReceipt(first.generation, 1, 100, 11, 12, false);
+    ring.recordPresentReceipt(second.generation, 2, 0, 13, 0, true);
+    CHECK(ring.drain(0) == HWSI_TIMEOUT);
+    CHECK(ring.releasePresentingSlot(second.slot_index, second.generation, 2));
+    CHECK(ring.drain(0) == HWSI_OK);
+    CHECK(ring.takeReceipts(receipts, 2) == 2u);
+    CHECK(receipts[0].present_id == 1u);
+    CHECK(receipts[0].presented_time_ns == 100u);
+    CHECK(receipts[0].acquire_wait_ns == 11u);
+    CHECK(receipts[0].present_gpu_ns == 12u);
+    CHECK(receipts[1].present_id == 2u);
+    CHECK(receipts[1].was_dropped);
+}
+
+void test_resize_between_release_and_receipt_resets_ordering() {
+    RingState ring(4, 8, 8);
+    AcquiredFrame frame{};
+    RingState::ClaimedFrame old{}, fresh{};
+    CHECK(produce_frame(ring, 99, frame));
+    CHECK(ring.claimFreshestReady(old));
+    CHECK(ring.releasePresentingSlot(old.slot_index, old.generation, 99));
+    const auto generation = ring.resize(16, 16);
+    CHECK(produce_frame(ring, 1, frame));
+    ring.recordPresentReceipt(old.generation, 99, 100, 11, 12, false);
+    HwsiPresentReceipt receipt{};
+    CHECK(ring.takeReceipts(&receipt, 1) == 1u);
+    CHECK(receipt.generation == old.generation);
+    CHECK(receipt.present_id == 99u);
+    CHECK(receipt.was_superseded);
+    CHECK(receipt.presented_time_ns == 0u);
+    CHECK(ring.stats().frames_presented == 0u);
+    CHECK(ring.claimFreshestReady(fresh));
+    CHECK(fresh.generation == generation);
+    CHECK(fresh.present_id == 1u);
+    ring.finishPresenting(fresh.slot_index, generation, 1, 200, 0, 0, false);
+    CHECK(ring.drain(0) == HWSI_OK);
+}
+
 void test_out_of_order_completion_keeps_newer_ready() {
     RingState ring(4u, 32u, 32u);
     AcquiredFrame newer{};
@@ -446,6 +559,9 @@ void test_equal_present_id_does_not_replace_ready() {
 
 void test_zero_present_id_can_replace_ready_latest() {
     RingState ring(4u, 8u, 8u);
+    AcquiredFrame late{};
+    CHECK(acquire_frame(ring, 0u, late));
+    CHECK(ring.markSubmitted(late.slot_index, late.generation, 4u) == HWSI_OK);
     AcquiredFrame numbered{};
     AcquiredFrame zero{};
     CHECK(acquire_frame(ring, 0u, numbered));
@@ -463,6 +579,14 @@ void test_zero_present_id_can_replace_ready_latest() {
     CHECK(ring.claimFreshestReady(claimed));
     CHECK(claimed.slot_index == zero.slot_index);
     CHECK(claimed.present_id == 0u);
+
+    CHECK(ring.markRenderCompleted(late.slot_index, late.generation, 4u) == HWSI_OK);
+    CHECK(ring.takeReceipts(&receipt, 1u) == 1u);
+    CHECK(receipt.present_id == 4u);
+    CHECK(receipt.was_superseded);
+    RingState::ClaimedFrame unexpected{};
+    CHECK(!ring.claimFreshestReady(unexpected));
+
     ring.finishPresenting(claimed.slot_index, claimed.generation, claimed.present_id,
                           10u, 1u, 1u, false);
     CHECK(ring.stats().frames_presented == 1u);
@@ -740,6 +864,9 @@ int main() {
     test_finite_drain_and_shutdown_state();
     test_finish_presenting_rejects_mismatched_identity();
     test_late_finish_does_not_release_reused_slot();
+    test_all_completion_schedules();
+    test_slot_reuse_before_receipt();
+    test_resize_between_release_and_receipt_resets_ordering();
     test_out_of_order_completion_keeps_newer_ready();
     test_equal_present_id_does_not_replace_ready();
     test_zero_present_id_can_replace_ready_latest();

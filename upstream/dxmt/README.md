@@ -15,15 +15,18 @@ plain `git format-patch` diff in upstream DXMT's own idioms.
 
 | Patch | Upstream pin | Coverage | ABI posture |
 | --- | --- | --- | --- |
-| `patches/v0.72/0001-dxmt-add-opt-in-async-latest-frame-presenter.patch` | `3d8d2aa15564401cbc978014950b14aa87c686c0` | D3D10/D3D11 on DXMT v0.72 | Matches CrossOver 26.3's exact 126-export `winemetal.dll` ABI with zero new `winemetal.dll` exports and zero COM/vtable layout changes |
-| `patches/head/0001-dxmt-add-opt-in-async-latest-frame-presenter-d3d11-d3d12.patch` | `f9bff574266e135291e00099de2268738b1f72ce` | D3D11 and D3D12 on upstream DXMT HEAD | Uses existing `winemetal.dll` interfaces with zero new exports and zero COM ABI changes |
+| `patches/v0.72/0001-dxmt-add-opt-in-async-latest-frame-presenter.patch` | `3d8d2aa15564401cbc978014950b14aa87c686c0` | D3D10/D3D11 on DXMT v0.72 **(frozen maintenance pin)** | Matches CrossOver 26.3's exact 126-export `winemetal.dll` ABI with zero new `winemetal.dll` exports and zero COM/vtable layout changes |
+| `patches/head/0001-dxmt-add-opt-in-async-latest-frame-presenter-d3d11-d3d12.patch` | `f9bff574266e135291e00099de2268738b1f72ce` | D3D11 and D3D12 on legacy DXMT HEAD **(superseded)** | Superseded by the active 5-PR upstream series targeting [dttdrv/mullion](../mullion/README.md) (Direct3D 10/11/12 on Metal 3 & Metal 4 + NVIDIA Reflex telemetry & pacing) |
 
-The v0.72 series is the validated CrossOver 26.3 path because CrossOver's
-built-in `winemetal.dll`/`winemetal.so` pair is preserved unchanged. The HEAD
-series is the forward-looking upstream form of the same presenter design and
-shares it across both the D3D11 and D3D12 swapchain paths. No DirectX 12
-performance result is claimed in this repository; the live CrossOver numbers
-below are the verified v0.72 D3D10/D3D11 results.
+The v0.72 series is **frozen** as the validated CrossOver 26.3 compatibility
+path because CrossOver's built-in `winemetal.dll`/`winemetal.so` pair is
+preserved unchanged. The `patches/head/` series is **superseded** by active
+Direct3D 10/11/12 Metal 3 & Metal 4 development for
+[`dttdrv/mullion`](../mullion/README.md), where live Apple M4 D3D11 and D3D12
+Metal 4 / Metal 3 async presentation and NVIDIA Reflex telemetry & pacing have
+been validated end-to-end. No DirectX 12 performance result is claimed for the
+archived DXMT HEAD patch; the live CrossOver numbers below are the verified
+v0.72 D3D10/D3D11 results.
 
 ## Architecture
 
