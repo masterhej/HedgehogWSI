@@ -91,6 +91,10 @@ set_action() {
     ACTION="$1"
 }
 
+redirect_runner() {
+    die "This helper only supports CrossOver bottles. For NotProton runners use tools/notproton/install_notproton.sh (see tools/notproton/README.md)."
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -111,9 +115,14 @@ parse_args() {
                 BACKEND="$2"
                 shift 2
                 ;;
+            --runner|--runner=*) redirect_runner ;;
             --bottle)
                 [[ $# -ge 2 ]] || die "Missing value for --bottle"
                 BOTTLE_ARG="$2"
+                if [[ "/$BOTTLE_ARG/" == */notproton/runners/* ||
+                      ( -d "$BOTTLE_ARG/lib/wine" && ! -f "$BOTTLE_ARG/cxbottle.conf" ) ]]; then
+                    redirect_runner
+                fi
                 shift 2
                 ;;
             --dylib)

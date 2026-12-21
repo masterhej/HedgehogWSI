@@ -11,7 +11,7 @@ extern "C" {
 
 #define HWSI_VERSION_MAJOR 0u
 #define HWSI_VERSION_MINOR 5u
-#define HWSI_VERSION_PATCH 0u
+#define HWSI_VERSION_PATCH 1u
 
 #if defined(_WIN32)
 #  if defined(HWSI_BUILDING_SHARED)

@@ -19,7 +19,7 @@ int g_failures = 0;
 
 static_assert(HWSI_VERSION_MAJOR == 0u, "HWSI_VERSION_MAJOR must be 0");
 static_assert(HWSI_VERSION_MINOR == 5u, "HWSI_VERSION_MINOR must be 5");
-static_assert(HWSI_VERSION_PATCH == 0u, "HWSI_VERSION_PATCH must be 0");
+static_assert(HWSI_VERSION_PATCH == 1u, "HWSI_VERSION_PATCH must be 1");
 
 struct ExtendedPacerConfig {
     HwsiPacerConfig base;
@@ -189,7 +189,7 @@ bool read_telemetry(HwsiPacer *pacer, HwsiPacerTelemetry &telemetry) {
 void test_version_macros() {
     CHECK(HWSI_VERSION_MAJOR == 0u);
     CHECK(HWSI_VERSION_MINOR == 5u);
-    CHECK(HWSI_VERSION_PATCH == 0u);
+    CHECK(HWSI_VERSION_PATCH == 1u);
 }
 
 void test_abi_rejects_null_and_undersized_structs() {

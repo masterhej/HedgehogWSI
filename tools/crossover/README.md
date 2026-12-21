@@ -1,5 +1,8 @@
 # HedgehogWSI CrossOver Integration & A/B Benchmarks
 
+For **NotProton** runners, use the [NotProton installer and per-game toggles](../notproton/README.md).
+The bottle helper below requires a CrossOver bottle with `cxbottle.conf`.
+
 Non-destructive macOS tooling for running HedgehogWSI's patched MoltenVK and
 patched DXMT inside CodeWeavers CrossOver 26+ bottles on Apple Silicon. Both
 implementations use an **asynchronous latest-completed-frame presenter** and are

@@ -267,6 +267,9 @@ flowchart LR
 
 ## Quickstart
 
+For Steam games using **NotProton**, follow the [per-game plugin guide](tools/notproton/README.md).
+Run `./tools/notproton/install_notproton.sh --apply` with the patched builds available, then enable the desired HedgehogWSI toggle for each game.
+
 ### 1. DirectX 8 / 9 / 9Ex via Patched `mtld3d` (Mach9 `v0.8.0+` & CrossOver Preview arm64)
 ```bash
 # Build the official PROD=1 release bundle (mtld3d.tar.xz) on Apple Silicon macOS:

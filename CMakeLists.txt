@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HedgehogWSI VERSION 0.5.0 LANGUAGES C CXX)
+project(HedgehogWSI VERSION 0.5.1 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJC OBJCXX)
@@ -126,6 +126,14 @@ endif()
 # ---- Tests ----
 if(HWSI_BUILD_TESTS)
     enable_testing()
+
+    if(UNIX)
+        add_test(NAME test_notproton_schema
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_notproton_schema.py")
+        add_test(NAME test_notproton_installer
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_notproton_installer.sh"
+                "${CMAKE_CURRENT_BINARY_DIR}/test-notproton-sandbox")
+    endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pacer.cpp")
         add_executable(test_pacer tests/test_pacer.cpp)
