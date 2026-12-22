@@ -39,7 +39,15 @@ for [dttdrv/mullion](https://github.com/dttdrv/mullion) (Direct3D 10, 11, and
 
 ## Verified Apple M4 Results
 
-All numbers below were measured on live **Apple M4 Mac mini** hardware (10-core
+> **Methodology**
+>
+> FPS and 1% Low FPS in the D3D11 and D3D12 tables measure producer
+> `Present()` submission throughput. They do not measure physical scanout.
+> With the screen unlocked in windowed immediate mode, `SyncQPCTime` rates
+> around 330-358 Hz reflect WindowServer compositor latches. The panel
+> still refreshes at **60.00 Hz**.
+
+The Mullion benchmarks ran on an **Apple M4 Mac mini** (10-core
 Apple M4 GPU, 16 GiB unified memory, GPU Family Metal 4 / Apple 9, ARM64X
 Mullion build running under Wine 12).
 
@@ -98,6 +106,44 @@ upstream Mullion (`8.38 ms` baseline).
   deterministically when applied and pass cleanly after revert.
 - All D3D11, D3D12 (Metal 4 and Metal 3), DXGI, and NVAPI GPU tests passed with
   `0 wrong results` under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`.
+
+---
+
+## v0.6.0 Display-Timing Findings & Mode Trade-Offs
+
+In the [unlocked Apple M4 native Metal benchmark](../../benchmarks/displayed_scanout_and_copy_overhead_m4_2026-12-22.md),
+direct rendering had lower median input-to-display latency under heavy GPU
+load (64 passes, `d=2`). Both direct modes used **0 extra copies and 0 MB
+of ring VRAM**. The uncapped asynchronous latest-completed-frame presenter
+used a 14.06 MB ring and copied each selected frame to a drawable.
+
+| Mode | Direct input p50 | Async input p50 | Async GPU copy |
+| --- | --- | --- | ---: |
+| VSync | `direct-vsync-paced` 34.23 ms | `async-mailbox` 40.60 ms | 1.487 ms |
+| Immediate | `direct-immediate` 10.15 ms | `async-immediate` 15.18 ms | 1.561 ms |
+
+These results support keeping `dxgi.asyncPresent` **off by default**.
+Opt in for CPU-bound, high-FPS titles using `SyncInterval=0` to keep the
+producer responsive during drawable waits. For GPU-bound DirectX 10/11/12
+games, prefer Reflex pre-input pacing (PRs 4 and 5, coordinated with
+[#663](https://github.com/dttdrv/mullion/issues/663)) to reduce latency.
+
+**Drawable queue depth.** In light `direct-vsync`, reducing
+`CAMetalLayer.maximumDrawableCount` from `d=3` to `d=2` cut median
+submit-to-display latency from 48.86 to 32.21 ms, saving **16.65 ms**
+(one vblank at 60 Hz). Mullion's `WMTLayerProps` leaves the macOS default
+of 3 in place. Changing it is a separate follow-up outside PRs 1-5, which
+leave the `winemetal` ABI unchanged.
+
+**Dropped frames.** Mullion's `winemetal_unix.c` already checks
+`drawable.presentedTime` before recording a timestamp. A value of `0.0`
+indicates a dropped frame and never generates a synthetic display time.
+
+**Upstream coordination.** [RFC #666](https://github.com/dttdrv/mullion/issues/666)
+outlines the stack. PR 1 opened as [#677](https://github.com/dttdrv/mullion/pull/677).
+The async design aligns `present_id` with submitted frames per
+[#669](https://github.com/dttdrv/mullion/issues/669) and preserves queued
+frames when `SetColorSpace1` or a resize triggers `LayerChanged`.
 
 ---
 
