@@ -2,6 +2,15 @@
   "version": 6,
   "configurePresets": [
     {
+      "name": "sdk-only",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/sdk-only",
+      "cacheVariables": {
+        "HWSI_BUILD_BENCH": "OFF",
+        "HWSI_BUILD_LAYER": "OFF"
+      }
+    },
+    {
       "name": "release",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/release",
@@ -23,11 +32,17 @@
       "binaryDir": "${sourceDir}/build/asan",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer"
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_OBJCXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer"
       }
     }
   ],
   "buildPresets": [
+    {
+      "name": "sdk-only",
+      "configurePreset": "sdk-only"
+    },
     {
       "name": "release",
       "configurePreset": "release"
@@ -42,6 +57,11 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "sdk-only",
+      "configurePreset": "sdk-only",
+      "output": { "outputOnFailure": true }
+    },
     {
       "name": "release",
       "configurePreset": "release",

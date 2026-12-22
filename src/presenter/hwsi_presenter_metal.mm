@@ -1,10 +1,9 @@
 // Standalone asynchronous latest-completed-frame presenter.
 // Objective-C++ ARC. Zero game-engine dependencies and no SDL.
 //
-// FIFO_DIRECT and MAILBOX_VSYNC keep display sync enabled. IMMEDIATE_ASYNC
-// sets displaySyncEnabled = NO (uncapped; not vsync MAILBOX). Every mode
-// samples private intermediate textures with a fullscreen triangle so
-// CAMetalLayer.framebufferOnly can stay YES.
+// MAILBOX_VSYNC enables display sync. IMMEDIATE_ASYNC disables it.
+// Both sample private intermediate textures with a fullscreen triangle
+// so CAMetalLayer.framebufferOnly can stay YES.
 
 #include "hedgehogwsi/hwsi_input.h"
 #include "hedgehogwsi/hwsi_presenter.h"
@@ -12,17 +11,16 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #include <pthread/qos.h>
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <mutex>
-#include <new>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -34,44 +32,72 @@
 #define MTLLanguageVersion2_4 ((MTLLanguageVersion)((2u << 16) + 4u))
 #endif
 
+using hedgehogwsi::hwsiGuarded;
 using hedgehogwsi::RingState;
+using hedgehogwsi::SubmissionKey;
 
 constexpr uint64_t kReadyWaitNs = 100000000ull;
 constexpr uint64_t kNilSpinFloorNs = 1000000ull;
-constexpr double kPresentClampSeconds = 5.0;
+constexpr auto kTeardownBudget = std::chrono::milliseconds(250);
+// A worker can still be in nextDrawable for up to one second after shutdown.
+constexpr auto kWorkerExitBudget = std::chrono::milliseconds(1200);
 
+#if defined(HWSI_METAL_PRESENTER_TESTS)
+void HwsiTestBeforeCommit(CAMetalLayer *layer, id<MTLCommandBuffer> buffer, std::mutex &commit_mu);
+#endif
+
+namespace hedgehogwsi {
 struct SlotWait {
-    void *event = nullptr;
+    id<MTLSharedEvent> event = nil;
     uint64_t value = 0;
-    uint64_t generation = 0;
+};
+} // namespace hedgehogwsi
+
+struct MetalTextures final : hedgehogwsi::TextureGeneration {
+    std::vector<id<MTLTexture>> slots;
+
+    void *texture(uint32_t index) const noexcept override { return (__bridge void *)slots[index]; }
 };
 
-struct HwsiPresenter {
+// A driver call may outlast the shutdown deadline. The worker holds only
+// shared state and never references the caller's presenter handle.
+struct PresenterState {
     id<MTLDevice> device = nil;
     CAMetalLayer *layer = nil;
     id<MTLCommandQueue> presentQueue = nil;
     id<MTLRenderPipelineState> pipeline = nil;
     dispatch_queue_t eventQueue = nullptr;
     MTLSharedEventListener *listener = nil;
-    std::vector<void *> textures;
-    // Superseded slot textures stay alive until drain or destroy so an acquired
-    // slot's MTLTexture pointer cannot dangle across resize.
-    std::vector<void *> retired;
-    std::vector<SlotWait> waits;
-    std::mutex texMu;
-    std::mutex waitMu;
     std::shared_ptr<RingState> ring;
-    std::thread worker;
-    std::atomic<HwsiResult> workerQosResult{HWSI_ERROR_INVALID_STATE};
     MTLPixelFormat mtlFormat = MTLPixelFormatBGRA8Unorm;
     bool telemetry = true;
-    bool savedDisplaySyncValid = false;
-    BOOL savedDisplaySync = YES;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    // Ring generation that owns `textures`. Same-size resizes keep MTLTexture
-    // dimensions, so acquire must not pair an old generation with a new texture.
-    uint64_t textureGeneration = 0;
+    double mediaToSteadyNs = 0;
+    // Lock order is resizeMu, commitMu, then the ring mutex.
+    std::recursive_mutex resizeMu;
+    bool resizing = false;
+    std::mutex commitMu;
+    std::mutex exitMu;
+    std::condition_variable exitCv;
+    bool exited = false;
+};
+
+struct SavedLayer {
+    bool valid = false;
+    BOOL displaySync = YES;
+    BOOL allowsTimeout = YES;
+    id<MTLDevice> device = nil;
+    MTLPixelFormat format = MTLPixelFormatInvalid;
+    BOOL framebufferOnly = YES;
+    BOOL presentsWithTransaction = NO;
+    CGSize size{};
+    NSUInteger drawableCount = 0;
+};
+
+struct HwsiPresenter {
+    std::shared_ptr<PresenterState> state = std::make_shared<PresenterState>();
+    std::thread worker;
+    SavedLayer saved;
+    ~HwsiPresenter();
 };
 
 namespace {
@@ -89,34 +115,21 @@ static uint64_t ElapsedSinceNs(uint64_t start_ns) {
     return now - start_ns;
 }
 
-static double ClampPresentDelta(double delta_seconds) {
-    if (delta_seconds > kPresentClampSeconds) {
-        return kPresentClampSeconds;
-    }
-    if (delta_seconds < -kPresentClampSeconds) {
-        return -kPresentClampSeconds;
-    }
-    return delta_seconds;
+// Use one offset per presenter so callback jitter cannot turn equal Metal
+// timestamps into a positive display interval.
+static double MediaToSteadyOffsetNs() {
+    const auto start = SteadyNowNs();
+    const double media_ns = CACurrentMediaTime() * 1e9;
+    return static_cast<double>(start) + ElapsedSinceNs(start) * 0.5 - media_ns;
 }
 
-// Map a CACurrentMediaTime() second value onto steady_clock nanoseconds.
-// The media-to-steady delta is clamped to ±5s. presentedTime == 0 is not
-// passed here; callers treat that as a dropped frame.
-static uint64_t SteadyNsFromMediaTime(double media_seconds) {
-    const double delta = ClampPresentDelta(media_seconds - CACurrentMediaTime());
-    const auto now_count = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
-    const long long delta_ns = std::llround(delta * 1000000000.0);
-    if (delta_ns >= 0) {
-        return static_cast<uint64_t>(now_count) + static_cast<uint64_t>(delta_ns);
-    }
-    const uint64_t now_ns = static_cast<uint64_t>(now_count);
-    const uint64_t magnitude = static_cast<uint64_t>(-delta_ns);
-    if (now_ns < magnitude) {
-        return 0;
-    }
-    return now_ns - magnitude;
+static uint64_t SteadyNsFromMediaTime(double media_seconds, double offset_ns) {
+    const double timestamp = media_seconds * 1e9 + offset_ns;
+    return timestamp > 0 && timestamp < static_cast<double>(UINT64_MAX) ? static_cast<uint64_t>(timestamp) : 0;
+}
+
+static bool ValidMetalTime(double seconds) {
+    return std::isfinite(seconds) && seconds > 0.0;
 }
 
 static uint64_t GpuDurationNs(id<MTLCommandBuffer> command_buffer) {
@@ -125,10 +138,11 @@ static uint64_t GpuDurationNs(id<MTLCommandBuffer> command_buffer) {
     }
     const double start = command_buffer.GPUStartTime;
     const double end = command_buffer.GPUEndTime;
-    if (start <= 0.0 || end < start) {
+    if (!ValidMetalTime(start) || !ValidMetalTime(end) || end <= start) {
         return 0;
     }
-    return static_cast<uint64_t>(std::llround((end - start) * 1000000000.0));
+    const double duration_ns = (end - start) * 1e9 + 0.5;
+    return duration_ns < static_cast<double>(UINT64_MAX) ? static_cast<uint64_t>(duration_ns) : 0;
 }
 
 static bool MapPixelFormat(HwsiPixelFormat format, MTLPixelFormat *out_format) {
@@ -150,56 +164,68 @@ static bool MapPixelFormat(HwsiPixelFormat format, MTLPixelFormat *out_format) {
     }
 }
 
-static bool KnownPresentMode(HwsiPresentMode mode) {
-    if (mode == HWSI_PRESENT_MODE_FIFO_DIRECT) {
-        return true;
-    }
-    if (mode == HWSI_PRESENT_MODE_IMMEDIATE_ASYNC) {
-        return true;
-    }
-    return mode == HWSI_PRESENT_MODE_MAILBOX_VSYNC;
+static void ConfigureLayer(HwsiPresenter &handle, const HwsiPresenterConfig *cfg) {
+    auto &state = *handle.state;
+    CAMetalLayer *layer = state.layer;
+    auto &saved = handle.saved;
+    saved.displaySync = layer.displaySyncEnabled;
+    saved.allowsTimeout = layer.allowsNextDrawableTimeout;
+    saved.device = layer.device;
+    saved.format = layer.pixelFormat;
+    saved.framebufferOnly = layer.framebufferOnly;
+    saved.presentsWithTransaction = layer.presentsWithTransaction;
+    saved.size = layer.drawableSize;
+    saved.drawableCount = layer.maximumDrawableCount;
+    saved.valid = true;
+
+    layer.allowsNextDrawableTimeout = YES;
+    layer.device = state.device;
+    layer.pixelFormat = state.mtlFormat;
+    layer.framebufferOnly = cfg->framebuffer_only_drawable ? YES : NO;
+    layer.presentsWithTransaction = NO;
+    layer.drawableSize = CGSizeMake(cfg->width, cfg->height);
+    layer.displaySyncEnabled = cfg->mode == HWSI_PRESENT_MODE_MAILBOX_VSYNC ? YES : NO;
+    layer.maximumDrawableCount = cfg->max_drawable_count == 2 ? 2 : 3;
 }
 
-static NSUInteger FallbackDrawableCount(HwsiPresentMode mode) {
-    if (mode == HWSI_PRESENT_MODE_FIFO_DIRECT) {
-        return 2;
+static void RestoreLayer(CAMetalLayer *layer, const SavedLayer &saved, bool rollback) {
+    if (!saved.valid) {
+        return;
     }
-    return 3;
-}
-
-// A caller-supplied count is honored only inside Apple's useful 2..3 range.
-// Anything else keeps the mode default (FIFO 2, async modes 3).
-static NSUInteger ResolveDrawableCount(const HwsiPresenterConfig *cfg) {
-    const uint32_t requested = cfg->max_drawable_count;
-    if (requested >= 2u && requested <= 3u) {
-        return requested;
+    hwsiGuarded([&] {
+        layer.displaySyncEnabled = saved.displaySync;
+        return HWSI_OK;
+    });
+    hwsiGuarded([&] {
+        layer.allowsNextDrawableTimeout = saved.allowsTimeout;
+        return HWSI_OK;
+    });
+    if (rollback) {
+        hwsiGuarded([&] {
+            layer.device = saved.device;
+            return HWSI_OK;
+        });
+        hwsiGuarded([&] {
+            layer.pixelFormat = saved.format;
+            return HWSI_OK;
+        });
+        hwsiGuarded([&] {
+            layer.framebufferOnly = saved.framebufferOnly;
+            return HWSI_OK;
+        });
+        hwsiGuarded([&] {
+            layer.presentsWithTransaction = saved.presentsWithTransaction;
+            return HWSI_OK;
+        });
+        hwsiGuarded([&] {
+            layer.drawableSize = saved.size;
+            return HWSI_OK;
+        });
+        hwsiGuarded([&] {
+            layer.maximumDrawableCount = saved.drawableCount;
+            return HWSI_OK;
+        });
     }
-    return FallbackDrawableCount(cfg->mode);
-}
-
-static void ApplyPresentMode(CAMetalLayer *layer, const HwsiPresenterConfig *cfg) {
-    switch (cfg->mode) {
-    case HWSI_PRESENT_MODE_FIFO_DIRECT:
-    case HWSI_PRESENT_MODE_MAILBOX_VSYNC:
-        layer.displaySyncEnabled = YES;
-        break;
-    case HWSI_PRESENT_MODE_IMMEDIATE_ASYNC:
-    default:
-        layer.displaySyncEnabled = NO;
-        break;
-    }
-    layer.maximumDrawableCount = ResolveDrawableCount(cfg);
-}
-
-static void ConfigureLayer(HwsiPresenter *presenter, const HwsiPresenterConfig *cfg) {
-    presenter->savedDisplaySync = presenter->layer.displaySyncEnabled;
-    presenter->savedDisplaySyncValid = true;
-    presenter->layer.device = presenter->device;
-    presenter->layer.pixelFormat = presenter->mtlFormat;
-    presenter->layer.framebufferOnly = cfg->framebuffer_only_drawable ? YES : NO;
-    presenter->layer.presentsWithTransaction = NO;
-    presenter->layer.drawableSize = CGSizeMake(cfg->width, cfg->height);
-    ApplyPresentMode(presenter->layer, cfg);
 }
 
 static const char *PresentShaderSource() {
@@ -248,7 +274,7 @@ static id<MTLLibrary> CompilePresentLibrary(id<MTLDevice> device) {
     return library;
 }
 
-static HwsiResult BuildPipeline(HwsiPresenter *presenter) {
+static HwsiResult BuildPipeline(PresenterState *presenter) {
     id<MTLLibrary> library = CompilePresentLibrary(presenter->device);
     if (!library) {
         return HWSI_ERROR_UNSUPPORTED;
@@ -274,24 +300,12 @@ static HwsiResult BuildPipeline(HwsiPresenter *presenter) {
     return HWSI_OK;
 }
 
-static void DestroyOwnedTextures(std::vector<void *> &textures) {
-    for (void *raw : textures) {
-        if (!raw) {
-            continue;
-        }
-        id<MTLTexture> texture = (__bridge_transfer id<MTLTexture>)raw;
-        (void)texture;
-    }
-    textures.clear();
-}
-
-static id<MTLTexture> MakePrivateTexture(id<MTLDevice> device, MTLPixelFormat format,
-                                        uint32_t width, uint32_t height, uint32_t index) {
-    MTLTextureDescriptor *desc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                                           width:width
-                                                          height:height
-                                                       mipmapped:NO];
+static id<MTLTexture> MakePrivateTexture(id<MTLDevice> device, MTLPixelFormat format, uint32_t width,
+                                         uint32_t height, uint32_t index) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                    width:width
+                                                                                   height:height
+                                                                                mipmapped:NO];
     if (!desc) {
         return nil;
     }
@@ -304,134 +318,58 @@ static id<MTLTexture> MakePrivateTexture(id<MTLDevice> device, MTLPixelFormat fo
     return texture;
 }
 
-static void RetireOwnedTextures(HwsiPresenter *presenter) {
-    for (void *raw : presenter->textures) {
-        if (!raw) {
-            continue;
-        }
-        presenter->retired.push_back(raw);
-    }
-    presenter->textures.clear();
-}
-
-static HwsiResult RebuildTexturesUnlocked(HwsiPresenter *presenter, uint32_t count,
-                                        uint32_t width, uint32_t height) {
-    std::vector<void *> fresh;
-    fresh.reserve(count);
+static std::shared_ptr<MetalTextures> MakeTextures(const PresenterState &state, uint32_t count, uint32_t width,
+                                                   uint32_t height) {
+    auto textures = std::make_shared<MetalTextures>();
+    textures->slots.reserve(count);
     for (uint32_t index = 0; index < count; ++index) {
-        id<MTLTexture> texture = MakePrivateTexture(presenter->device, presenter->mtlFormat,
-                                                    width, height, index);
+        id<MTLTexture> texture = MakePrivateTexture(state.device, state.mtlFormat, width, height, index);
         if (!texture) {
-            DestroyOwnedTextures(fresh);
-            return HWSI_ERROR_OUT_OF_MEMORY;
+            return nullptr;
         }
-        fresh.push_back((__bridge_retained void *)texture);
+        textures->slots.push_back(texture);
     }
-    RetireOwnedTextures(presenter);
-    presenter->textures.swap(fresh);
-    presenter->width = width;
-    presenter->height = height;
-    return HWSI_OK;
+    return textures;
 }
 
-static bool ClaimSource(HwsiPresenter *presenter, RingState::ClaimedFrame *frame,
-                        id<MTLTexture> __strong *out_texture) {
-    std::lock_guard<std::mutex> lock(presenter->texMu);
-    if (!presenter->ring->claimFreshestReady(*frame)) {
-        return false;
+static HwsiResult ResizePresenter(PresenterState &state, uint32_t width, uint32_t height) {
+    auto textures = MakeTextures(state, state.ring->slotCount(), width, height);
+    if (!textures) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
     }
-    *out_texture = nil;
-    if (frame->slot_index >= presenter->textures.size()) {
-        return true;
+    std::lock_guard commit(state.commitMu);
+    if (state.ring->isShuttingDown()) {
+        return HWSI_ERROR_CANCELLED;
     }
-    void *raw = presenter->textures[frame->slot_index];
-    if (!raw) {
-        return true;
+    const CGSize previous = state.layer.drawableSize;
+    const auto result = hwsiGuarded([&] {
+        state.layer.drawableSize = CGSizeMake(width, height);
+        return state.ring->resize(width, height, std::move(textures)) ? HWSI_OK : HWSI_ERROR_CANCELLED;
+    });
+    if (result != HWSI_OK) {
+        hwsiGuarded([&] {
+            state.layer.drawableSize = previous;
+            return HWSI_OK;
+        });
     }
-    *out_texture = (__bridge id<MTLTexture>)raw;
-    return true;
+    return result;
 }
 
-static void ReleaseWait(SlotWait *wait) {
-    if (!wait) {
-        return;
-    }
-    if (wait->event) {
-        id<MTLSharedEvent> event = (__bridge_transfer id<MTLSharedEvent>)wait->event;
+static HwsiResult ScheduleEventReady(const PresenterState &state, SubmissionKey key,
+                                     const hedgehogwsi::SlotWait &wait) {
+    const std::weak_ptr<RingState> weak = state.ring;
+    MTLSharedEventNotificationBlock notify = ^(id<MTLSharedEvent> event, uint64_t value) {
         (void)event;
-    }
-    wait->event = nullptr;
-    wait->value = 0;
-    wait->generation = 0;
-}
-
-static void StoreSlotWait(HwsiPresenter *presenter, uint32_t slot, id<MTLSharedEvent> event,
-                          uint64_t value, uint64_t generation) {
-    std::lock_guard<std::mutex> lock(presenter->waitMu);
-    if (slot >= presenter->waits.size()) {
-        return;
-    }
-    ReleaseWait(&presenter->waits[slot]);
-    presenter->waits[slot].generation = generation;
-    if (!event) {
-        return;
-    }
-    presenter->waits[slot].event = (__bridge_retained void *)event;
-    presenter->waits[slot].value = value;
-}
-
-static void ClearMatchingWait(HwsiPresenter *presenter, uint32_t slot, uint64_t generation) {
-    std::lock_guard<std::mutex> lock(presenter->waitMu);
-    if (slot >= presenter->waits.size()) {
-        return;
-    }
-    if (presenter->waits[slot].generation != generation) {
-        return;
-    }
-    ReleaseWait(&presenter->waits[slot]);
-}
-
-static void CopySlotEvent(HwsiPresenter *presenter, uint32_t slot, uint64_t generation,
-                          id<MTLSharedEvent> __strong *out_event, uint64_t *out_value) {
-    *out_event = nil;
-    *out_value = 0;
-    std::lock_guard<std::mutex> lock(presenter->waitMu);
-    if (slot >= presenter->waits.size() || presenter->waits[slot].event == nullptr) {
-        return;
-    }
-    if (presenter->waits[slot].generation != generation) {
-        return;
-    }
-    *out_event = (__bridge id<MTLSharedEvent>)presenter->waits[slot].event;
-    *out_value = presenter->waits[slot].value;
-}
-
-static void ClearStaleWaits(HwsiPresenter *presenter, uint64_t new_generation) {
-    std::lock_guard<std::mutex> lock(presenter->waitMu);
-    for (SlotWait &wait : presenter->waits) {
-        if (wait.generation != new_generation) {
-            ReleaseWait(&wait);
-        }
-    }
-}
-
-static void ScheduleEventReady(HwsiPresenter *presenter, uint32_t slot, uint64_t generation,
-                               uint64_t present_id, id<MTLSharedEvent> event, uint64_t value) {
-    std::shared_ptr<RingState> ring = presenter->ring;
-    MTLSharedEventNotificationBlock notify =
-        ^(id<MTLSharedEvent> signaledEvent, uint64_t signaledValue) {
-            (void)signaledEvent;
-            (void)signaledValue;
-            ring->markRenderCompleted(slot, generation, present_id);
-        };
-    [event notifyListener:presenter->listener atValue:value block:notify];
-}
-
-static void ReleaseAllWaits(HwsiPresenter *presenter) {
-    std::lock_guard<std::mutex> lock(presenter->waitMu);
-    for (SlotWait &wait : presenter->waits) {
-        ReleaseWait(&wait);
-    }
+        (void)value;
+        hwsiGuarded([&] {
+            if (auto ring = weak.lock()) {
+                return ring->markRenderCompleted(key);
+            }
+            return HWSI_ERROR_CANCELLED;
+        });
+    };
+    [wait.event notifyListener:state.listener atValue:wait.value block:notify];
+    return HWSI_OK;
 }
 
 static bool EncodeFullscreen(id<MTLCommandBuffer> command_buffer, id<MTLRenderPipelineState> pipeline,
@@ -457,414 +395,326 @@ static bool EncodeFullscreen(id<MTLCommandBuffer> command_buffer, id<MTLRenderPi
     return true;
 }
 
-static void AddPresentedReceipt(std::shared_ptr<RingState> ring, id<MTLCommandBuffer> command_buffer,
-                                id<CAMetalDrawable> drawable, RingState::ClaimedFrame frame,
-                                uint64_t acquire_ns, bool telemetry,
-                                std::shared_ptr<std::atomic<bool>> receipt_emitted) {
+static void RecordDisplayFeedback(RingState &ring, SubmissionKey key, id<MTLDrawable> presented,
+                                  uint64_t acquire_ns, double offset_ns,
+                                  const std::shared_ptr<std::atomic<uint64_t>> &gpu_ns) {
+    const double time = presented.presentedTime;
+    const bool dropped = !ValidMetalTime(time);
+    const uint64_t timestamp = gpu_ns && !dropped ? SteadyNsFromMediaTime(time, offset_ns) : 0;
+    const uint64_t duration = gpu_ns ? gpu_ns->load(std::memory_order_acquire) : 0;
+    ring.recordPresentReceipt(key, timestamp, acquire_ns, duration, dropped);
+}
+
+static void AddPresentHandlers(const PresenterState &state, id<MTLCommandBuffer> buffer,
+                               id<CAMetalDrawable> drawable, SubmissionKey key, uint64_t acquire_ns) {
+    const std::weak_ptr<RingState> weak = state.ring;
+    const double offset_ns = state.mediaToSteadyNs;
+    // Keep timing independent of the command buffer's lifetime. The drawable
+    // handler must still report displayed vs dropped when timing is disabled.
+    const auto gpu_ns = state.telemetry ? std::make_shared<std::atomic<uint64_t>>(0) : nullptr;
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-        if (receipt_emitted->exchange(true, std::memory_order_acq_rel)) {
+        auto ring = weak.lock();
+        if (!ring || !ring->callbacksValid()) {
             return;
         }
-        const bool dropped = presented.presentedTime == 0.0;
-        uint64_t presented_ns = 0;
-        if (!dropped) {
-            presented_ns = SteadyNsFromMediaTime(presented.presentedTime);
+        const auto result = hwsiGuarded([&] {
+            RecordDisplayFeedback(*ring, key, presented, acquire_ns, offset_ns, gpu_ns);
+            return HWSI_OK;
+        });
+        if (result != HWSI_OK) {
+            ring->recordPresentReceipt(key, 0, acquire_ns, 0, true);
         }
-        const uint64_t gpu_ns = telemetry ? GpuDurationNs(command_buffer) : 0ull;
-        ring->recordPresentReceipt(frame.generation, frame.present_id, presented_ns,
-                                   acquire_ns, gpu_ns, dropped);
+    }];
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        auto ring = weak.lock();
+        if (!ring || !ring->callbacksValid()) {
+            return;
+        }
+        const auto result = hwsiGuarded([&] {
+            if (completed.status != MTLCommandBufferStatusCompleted) {
+                return HWSI_ERROR_DEVICE_LOST;
+            }
+            const uint64_t duration = gpu_ns ? GpuDurationNs(completed) : 0;
+            if (gpu_ns) {
+                gpu_ns->store(duration, std::memory_order_release);
+            }
+            ring->releasePresentingSlot(key, duration);
+            return HWSI_OK;
+        });
+        if (result != HWSI_OK) {
+            ring->finishPresenting(key, 0, acquire_ns, 0, true);
+        }
     }];
 }
 
-static bool CommitPresent(HwsiPresenter *presenter, id<CAMetalDrawable> drawable, id<MTLTexture> source,
-                          RingState::ClaimedFrame frame, uint64_t acquire_ns,
-                          id<MTLSharedEvent> event, uint64_t event_value) {
-    id<MTLCommandBuffer> command_buffer = [presenter->presentQueue commandBuffer];
-    if (!command_buffer) {
-        return false;
-    }
-    command_buffer.label = @"hwsi.present";
-    if (event) {
-        [command_buffer encodeWaitForEvent:event value:event_value];
-    }
-    if (!EncodeFullscreen(command_buffer, presenter->pipeline, source, drawable)) {
-        return false;
-    }
-    const auto ring = presenter->ring;
-    const auto receipt_emitted = std::make_shared<std::atomic<bool>>(false);
-    AddPresentedReceipt(ring, command_buffer, drawable, frame, acquire_ns, presenter->telemetry, receipt_emitted);
-    [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        ring->releasePresentingSlot(frame.slot_index, frame.generation, frame.present_id);
-        if (completed.status != MTLCommandBufferStatusCompleted &&
-            !receipt_emitted->exchange(true, std::memory_order_acq_rel)) {
-            ring->recordPresentReceipt(frame.generation, frame.present_id, 0, acquire_ns, 0, true);
-        }
-    }];
-    [command_buffer presentDrawable:drawable];
-    [command_buffer commit];
-    return true;
-}
-
-static void FinishDropped(const std::shared_ptr<RingState> &ring, const RingState::ClaimedFrame &frame,
-                          uint64_t acquire_ns) {
-    ring->finishPresenting(frame.slot_index, frame.generation, frame.present_id, 0, acquire_ns, 0, true);
-}
-
-static void PublishClaimedFrame(HwsiPresenter *presenter, id<CAMetalDrawable> drawable, uint64_t acquire_ns) {
-    RingState::ClaimedFrame frame{};
-    id<MTLTexture> source = nil;
-    if (!ClaimSource(presenter, &frame, &source)) {
-        return;
-    }
-    id<MTLSharedEvent> event = nil;
-    uint64_t event_value = 0;
-    CopySlotEvent(presenter, frame.slot_index, frame.generation, &event, &event_value);
-    if (!source || !CommitPresent(presenter, drawable, source, frame, acquire_ns, event, event_value)) {
-        FinishDropped(presenter->ring, frame, acquire_ns);
-    }
-}
-
-static void BackoffIfInstantNil(uint64_t acquire_ns) {
-    if (acquire_ns >= kNilSpinFloorNs) {
-        return;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-}
-
-// Freshness order: wait until some frame is ready, call nextDrawable with no
-// RingState lock held, then claim the freshest completed slot.
-static void PumpOnce(HwsiPresenter *presenter) {
-    if (presenter->ring->isShuttingDown()) {
-        return;
-    }
-    const HwsiResult ready = presenter->ring->waitForReadyFrame(kReadyWaitNs);
-    if (ready != HWSI_OK || presenter->ring->isShuttingDown()) {
-        return;
-    }
-    const uint64_t started = SteadyNowNs();
-    id<CAMetalDrawable> drawable = [presenter->layer nextDrawable];
-    const uint64_t acquire_ns = ElapsedSinceNs(started);
-    if (!drawable) {
-        presenter->ring->recordNilDrawable(acquire_ns);
-        BackoffIfInstantNil(acquire_ns);
-        return;
-    }
-    PublishClaimedFrame(presenter, drawable, acquire_ns);
-}
-
-static void PresenterMain(HwsiPresenter *presenter) {
-    presenter->workerQosResult.store(hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_PRESENTER_WORKER));
-    while (!presenter->ring->isShuttingDown()) {
-        @autoreleasepool {
-            PumpOnce(presenter);
-        }
-    }
-}
-
-static bool ValidDimensions(const HwsiPresenterConfig *cfg) {
-    return cfg->width > 0 && cfg->height > 0 && cfg->slot_count >= 4u;
-}
-
-static bool ValidCreateArgs(const HwsiPresenterConfig *cfg, HwsiPresenter **out_presenter) {
-    if (!cfg || !out_presenter) {
-        return false;
-    }
-    if (cfg->struct_size != 0 && cfg->struct_size < sizeof(HwsiPresenterConfig)) {
-        return false;
-    }
-    if (!cfg->mtl_device || !cfg->ca_metal_layer) {
-        return false;
-    }
-    if (!ValidDimensions(cfg) || !KnownPresentMode(cfg->mode)) {
-        return false;
-    }
-    return true;
-}
-
-static HwsiResult InitPresenter(HwsiPresenter *presenter, const HwsiPresenterConfig *cfg) {
-    presenter->device = (__bridge id<MTLDevice>)cfg->mtl_device;
-    presenter->layer = (__bridge CAMetalLayer *)cfg->ca_metal_layer;
-    presenter->telemetry = cfg->enable_presented_telemetry;
-    if (!MapPixelFormat(cfg->pixel_format, &presenter->mtlFormat)) {
-        return HWSI_ERROR_UNSUPPORTED;
-    }
-    ConfigureLayer(presenter, cfg);
-    presenter->presentQueue = [presenter->device newCommandQueue];
-    if (!presenter->presentQueue) {
-        return HWSI_ERROR_UNSUPPORTED;
-    }
-    presenter->presentQueue.label = @"hwsi.present.queue";
-    HwsiResult rc = BuildPipeline(presenter);
-    if (rc != HWSI_OK) {
-        return rc;
-    }
-    rc = RebuildTexturesUnlocked(presenter, cfg->slot_count, cfg->width, cfg->height);
-    if (rc != HWSI_OK) {
-        return rc;
-    }
-    presenter->waits.assign(cfg->slot_count, SlotWait{});
-    presenter->ring = std::make_shared<RingState>(cfg->slot_count, cfg->width, cfg->height);
-    presenter->textureGeneration = presenter->ring->stats().generation;
-    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    presenter->eventQueue = dispatch_queue_create("com.hedgehogwsi.presenter.events", attr);
-    if (!presenter->eventQueue) {
+static HwsiResult CommitPresent(PresenterState &state, id<CAMetalDrawable> drawable,
+                                const RingState::ClaimedFrame &frame, uint64_t acquire_ns) {
+    id<MTLTexture> source = (__bridge id<MTLTexture>)frame.textures->texture(frame.key.slot);
+    id<MTLCommandBuffer> buffer = [state.presentQueue commandBuffer];
+    if (!buffer) {
         return HWSI_ERROR_OUT_OF_MEMORY;
     }
-    presenter->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:presenter->eventQueue];
-    if (!presenter->listener) {
-        return HWSI_ERROR_OUT_OF_MEMORY;
+    buffer.label = @"hwsi.present";
+    if (frame.wait) {
+        [buffer encodeWaitForEvent:frame.wait->event value:frame.wait->value];
     }
-    presenter->worker = std::thread(PresenterMain, presenter);
+    if (!EncodeFullscreen(buffer, state.pipeline, source, drawable)) {
+        return HWSI_ERROR_INTERNAL;
+    }
+    AddPresentHandlers(state, buffer, drawable, frame.key, acquire_ns);
+#if defined(HWSI_METAL_PRESENTER_TESTS)
+    HwsiTestBeforeCommit(state.layer, buffer, state.commitMu);
+#endif
+    std::lock_guard commit(state.commitMu);
+    if (!state.ring->prepareForCommit(frame.key)) {
+        return HWSI_ERROR_CANCELLED;
+    }
+    [buffer presentDrawable:drawable];
+    [buffer commit];
     return HWSI_OK;
 }
 
-static bool SlotSubmitFailed(HwsiResult submitted) {
-    if (submitted == HWSI_OK) {
-        return false;
-    }
-    return submitted != HWSI_ERROR_INVALID_STATE;
-}
-
-struct AcquiredIds {
-    uint32_t index = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
+static void PumpOnce(PresenterState &state) {
     uint64_t generation = 0;
-};
-
-static bool TextureSizeMatches(id<MTLTexture> texture, uint32_t width, uint32_t height) {
-    if (!texture) {
-        return false;
-    }
-    return texture.width == width && texture.height == height;
-}
-
-static bool LookupMatchingTexture(HwsiPresenter *presenter, const AcquiredIds &ids, HwsiPresenterSlot *out_slot) {
-    std::lock_guard<std::mutex> lock(presenter->texMu);
-    if (ids.index >= presenter->textures.size()) {
-        return false;
-    }
-    if (presenter->textureGeneration != ids.generation) {
-        return false;
-    }
-    void *raw = presenter->textures[ids.index];
-    id<MTLTexture> texture = raw ? (__bridge id<MTLTexture>)raw : nil;
-    if (!TextureSizeMatches(texture, ids.width, ids.height)) {
-        return false;
-    }
-    if (presenter->width != ids.width || presenter->height != ids.height) {
-        return false;
-    }
-    out_slot->slot_index = ids.index;
-    out_slot->generation = ids.generation;
-    out_slot->width = ids.width;
-    out_slot->height = ids.height;
-    out_slot->mtl_texture = raw;
-    return true;
-}
-
-static void DropMismatchedSlot(const std::shared_ptr<RingState> &ring, const AcquiredIds &ids) {
-    const HwsiResult submitted = ring->markSubmitted(ids.index, ids.generation, 0);
-    if (submitted == HWSI_ERROR_INVALID_ARGUMENT) {
+    if (state.ring->waitForReadyFrame(kReadyWaitNs, &generation) != HWSI_OK) {
         return;
     }
-    (void)ring->markRenderCompleted(ids.index, ids.generation, 0);
-}
-
-static uint64_t RemainingTimeout(uint64_t start_ns, uint64_t timeout_ns) {
-    const uint64_t elapsed = ElapsedSinceNs(start_ns);
-    if (elapsed >= timeout_ns) {
-        return 0;
+    const uint64_t started = state.telemetry ? SteadyNowNs() : 0;
+    id<CAMetalDrawable> drawable = [state.layer nextDrawable];
+    const uint64_t acquire_ns = state.telemetry ? ElapsedSinceNs(started) : 0;
+    if (!drawable) {
+        state.ring->recordNilDrawable(acquire_ns);
+        if (acquire_ns < kNilSpinFloorNs) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return;
     }
-    return timeout_ns - elapsed;
+
+    RingState::ClaimedFrame frame{};
+    if (!state.ring->claimFreshestReady(frame, generation)) {
+        return;
+    }
+    const auto result = hwsiGuarded([&] { return CommitPresent(state, drawable, frame, acquire_ns); });
+    if (result != HWSI_OK && result != HWSI_ERROR_CANCELLED) {
+        state.ring->finishPresenting(frame.key, 0, acquire_ns, 0, true);
+    }
 }
 
-static bool TimeoutElapsed(uint64_t start_ns, uint64_t timeout_ns) {
-    return ElapsedSinceNs(start_ns) >= timeout_ns;
+static void PresenterMain(std::shared_ptr<PresenterState> state) {
+    const auto result = hwsiGuarded([&] {
+        (void)hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_PRESENTER_WORKER);
+        while (!state->ring->isShuttingDown()) {
+            @autoreleasepool {
+                PumpOnce(*state);
+            }
+        }
+        return HWSI_OK;
+    });
+    if (result != HWSI_OK) {
+        state->ring->requestShutdown();
+    }
+    std::lock_guard lock(state->exitMu);
+    state->exited = true;
+    state->exitCv.notify_all();
+}
+
+static HwsiResult InitPresenter(HwsiPresenter &handle, const HwsiPresenterConfig *cfg) {
+    auto &state = *handle.state;
+    if (!MapPixelFormat(cfg->pixel_format, &state.mtlFormat)) {
+        return HWSI_ERROR_UNSUPPORTED;
+    }
+    state.device = (__bridge id<MTLDevice>)cfg->mtl_device;
+    state.layer = (__bridge CAMetalLayer *)cfg->ca_metal_layer;
+    state.telemetry = cfg->enable_presented_telemetry;
+    state.mediaToSteadyNs = state.telemetry ? MediaToSteadyOffsetNs() : 0;
+    state.presentQueue = [state.device newCommandQueue];
+    if (!state.presentQueue) {
+        return HWSI_ERROR_UNSUPPORTED;
+    }
+    state.presentQueue.label = @"hwsi.present.queue";
+    const auto result = BuildPipeline(&state);
+    if (result != HWSI_OK) {
+        return result;
+    }
+    auto textures = MakeTextures(state, cfg->slot_count, cfg->width, cfg->height);
+    if (!textures) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
+    }
+    const uint32_t bytes_per_pixel = cfg->pixel_format == HWSI_PIXEL_FORMAT_RGBA16_FLOAT ? 8u : 4u;
+    state.ring = std::make_shared<RingState>(cfg->slot_count, cfg->width, cfg->height, std::move(textures),
+                                             state.telemetry, bytes_per_pixel);
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    state.eventQueue = dispatch_queue_create("com.hedgehogwsi.presenter.events", attr);
+    if (!state.eventQueue) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
+    }
+    state.listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:state.eventQueue];
+    if (!state.listener) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
+    }
+    ConfigureLayer(handle, cfg);
+    handle.worker = std::thread(PresenterMain, handle.state);
+    return HWSI_OK;
 }
 
 } // namespace
 
+HwsiPresenter::~HwsiPresenter() {
+    const bool rollback = !worker.joinable();
+    const auto deadline = std::chrono::steady_clock::now() + kTeardownBudget;
+    hwsiGuarded([&] {
+        if (state->ring) {
+            state->ring->requestShutdown(deadline);
+        }
+        if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
+            std::unique_lock lock(state->exitMu);
+            if (state->exitCv.wait_for(lock, kWorkerExitBudget, [this] { return state->exited; })) {
+                lock.unlock();
+                worker.join();
+            }
+        }
+        return HWSI_OK;
+    });
+    if (worker.joinable()) {
+        worker.detach();
+        // The worker still owns the layer and may be inside a driver call.
+        return;
+    }
+    RestoreLayer(state->layer, saved, rollback);
+}
+
 extern "C" {
 
 void hwsi_presenter_default_config(HwsiPresenterConfig *out_cfg) {
-    if (!out_cfg) {
-        return;
-    }
-    std::memset(out_cfg, 0, sizeof(*out_cfg));
-    out_cfg->struct_size = static_cast<uint32_t>(sizeof(*out_cfg));
-    out_cfg->pixel_format = HWSI_PIXEL_FORMAT_BGRA8_UNORM;
-    out_cfg->slot_count = 4u;
-    out_cfg->max_drawable_count = 3u;
-    out_cfg->mode = HWSI_PRESENT_MODE_IMMEDIATE_ASYNC;
-    out_cfg->framebuffer_only_drawable = true;
-    out_cfg->enable_presented_telemetry = true;
+    hwsiGuarded([&] { return hedgehogwsi::defaultPresenterConfig(out_cfg); });
 }
 
 HwsiResult hwsi_presenter_create(const HwsiPresenterConfig *cfg, HwsiPresenter **out_presenter) {
-    if (!ValidCreateArgs(cfg, out_presenter)) {
-        if (out_presenter) {
-            *out_presenter = nullptr;
+    return hwsiGuarded([&] {
+        const auto validation = hedgehogwsi::validatePresenterCreate(cfg, out_presenter);
+        if (validation != HWSI_OK) {
+            return validation;
         }
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    *out_presenter = nullptr;
-    HwsiPresenter *presenter = new (std::nothrow) HwsiPresenter();
-    if (!presenter) {
-        return HWSI_ERROR_OUT_OF_MEMORY;
-    }
-    const HwsiResult rc = InitPresenter(presenter, cfg);
-    if (rc != HWSI_OK) {
-        hwsi_presenter_destroy(presenter);
-        return rc;
-    }
-    *out_presenter = presenter;
-    return HWSI_OK;
+        if (!cfg->mtl_device || !cfg->ca_metal_layer || !cfg->width || !cfg->height || cfg->slot_count < 4) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
+        }
+        auto presenter = std::make_unique<HwsiPresenter>();
+        const auto result = InitPresenter(*presenter, cfg);
+        if (result == HWSI_OK) {
+            *out_presenter = presenter.release();
+        }
+        return result;
+    });
 }
 
 void hwsi_presenter_destroy(HwsiPresenter *presenter) {
-    if (!presenter) {
-        return;
-    }
-    if (presenter->layer && presenter->savedDisplaySyncValid) {
-        // An offscreen synced layer can block inside nextDrawable. Force the
-        // worker to observe shutdown, then give the borrowed layer its original sync.
-        presenter->layer.displaySyncEnabled = NO;
-    }
-    if (presenter->ring) {
-        presenter->ring->requestShutdown();
-    }
-    if (presenter->worker.joinable()) {
-        presenter->worker.join();
-    }
-    if (presenter->layer && presenter->savedDisplaySyncValid) {
-        presenter->layer.displaySyncEnabled = presenter->savedDisplaySync;
-    }
-    ReleaseAllWaits(presenter);
-    {
-        std::lock_guard<std::mutex> lock(presenter->texMu);
-        DestroyOwnedTextures(presenter->textures);
-        DestroyOwnedTextures(presenter->retired);
-    }
-    presenter->listener = nil;
-    presenter->eventQueue = nil;
-    presenter->pipeline = nil;
-    presenter->presentQueue = nil;
-    presenter->layer = nil;
-    presenter->device = nil;
-    presenter->ring.reset();
-    delete presenter;
+    hwsiGuarded([&] {
+        delete presenter;
+        return HWSI_OK;
+    });
 }
 
 HwsiResult hwsi_presenter_resize(HwsiPresenter *presenter, uint32_t width, uint32_t height) {
-    if (!presenter || width == 0 || height == 0) {
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    {
-        std::lock_guard<std::mutex> lock(presenter->texMu);
-        const uint32_t count = static_cast<uint32_t>(presenter->textures.size());
-        const HwsiResult rc = RebuildTexturesUnlocked(presenter, count, width, height);
-        if (rc != HWSI_OK) {
-            return rc;
+    return hwsiGuarded([&] {
+        if (!presenter || !width || !height) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
         }
-        const uint64_t new_generation = presenter->ring->resize(width, height);
-        presenter->textureGeneration = new_generation;
-        ClearStaleWaits(presenter, new_generation);
-    }
-    presenter->layer.drawableSize = CGSizeMake(width, height);
-    return HWSI_OK;
+        const auto state = presenter->state;
+        std::lock_guard lock(state->resizeMu);
+        // A layer observer can re-enter synchronously from setDrawableSize:.
+        if (state->resizing) {
+            return HWSI_ERROR_INVALID_STATE;
+        }
+        state->resizing = true;
+        const auto result = hwsiGuarded([&] { return ResizePresenter(*state, width, height); });
+        state->resizing = false;
+        return result;
+    });
 }
 
-HwsiResult hwsi_presenter_acquire_slot(HwsiPresenter *presenter, uint64_t timeout_ns, HwsiPresenterSlot *out_slot) {
-    if (!presenter || !out_slot || !presenter->ring) {
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    std::memset(out_slot, 0, sizeof(*out_slot));
-    const uint64_t started = SteadyNowNs();
-    for (;;) {
-        AcquiredIds ids;
-        const HwsiResult rc = presenter->ring->acquireSlot(RemainingTimeout(started, timeout_ns),
-                                                          ids.index, ids.generation, ids.width, ids.height);
-        if (rc != HWSI_OK) {
-            return rc;
+HwsiResult hwsi_presenter_acquire_slot(HwsiPresenter *presenter, uint64_t timeout_ns,
+                                       HwsiPresenterSlot *out_slot) {
+    return hwsiGuarded([&] {
+        if (!presenter || !out_slot) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
         }
-        if (LookupMatchingTexture(presenter, ids, out_slot)) {
-            return HWSI_OK;
-        }
-        DropMismatchedSlot(presenter->ring, ids);
-        if (TimeoutElapsed(started, timeout_ns)) {
-            return HWSI_TIMEOUT;
-        }
-    }
+        *out_slot = {};
+        const auto ring = presenter->state->ring;
+        return ring->acquireSlot(timeout_ns, *out_slot);
+    });
 }
 
 HwsiResult hwsi_presenter_submit_slot(HwsiPresenter *presenter, uint32_t slot_index, uint64_t generation,
-                                    void *mtl_shared_event, uint64_t signal_value, uint64_t present_id) {
-    if (!presenter) {
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    const HwsiResult submitted = presenter->ring->markSubmitted(slot_index, generation, present_id);
-    if (submitted != HWSI_OK) {
-        return submitted;
-    }
-    id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)mtl_shared_event;
-    if (!event) {
-        ClearMatchingWait(presenter, slot_index, generation);
-        return presenter->ring->markRenderCompleted(slot_index, generation, present_id);
-    }
-    StoreSlotWait(presenter, slot_index, event, signal_value, generation);
-    ScheduleEventReady(presenter, slot_index, generation, present_id, event, signal_value);
-    return HWSI_OK;
+                                      void *mtl_shared_event, uint64_t signal_value, uint64_t present_id) {
+    return hwsiGuarded([&] {
+        if (!presenter) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
+        }
+        const auto state = presenter->state;
+        std::shared_ptr<hedgehogwsi::SlotWait> wait;
+        if (mtl_shared_event) {
+            wait = std::make_shared<hedgehogwsi::SlotWait>();
+            wait->event = (__bridge id<MTLSharedEvent>)mtl_shared_event;
+            wait->value = signal_value;
+        }
+        SubmissionKey key{};
+        const auto result = state->ring->markSubmitted(slot_index, generation, present_id, key, wait);
+        if (result != HWSI_OK) {
+            return result;
+        }
+        if (!wait) {
+            return state->ring->markRenderCompleted(key);
+        }
+        const auto scheduled = hwsiGuarded([&] { return ScheduleEventReady(*state, key, *wait); });
+        if (scheduled != HWSI_OK) {
+            state->ring->cancelSubmission(key);
+        }
+        return scheduled;
+    });
 }
 
-HwsiResult hwsi_presenter_notify_slot_ready(HwsiPresenter *presenter, uint32_t slot_index,
-                                          uint64_t generation, uint64_t present_id) {
-    if (!presenter) {
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    const HwsiResult submitted = presenter->ring->markSubmitted(slot_index, generation, present_id);
-    if (SlotSubmitFailed(submitted)) {
-        return submitted;
-    }
-    const HwsiResult completed = presenter->ring->markRenderCompleted(slot_index, generation, present_id);
-    if (completed != HWSI_OK && completed != HWSI_OUT_OF_DATE) {
-        return completed;
-    }
-    ClearMatchingWait(presenter, slot_index, generation);
-    return completed;
+HwsiResult hwsi_presenter_notify_slot_ready(HwsiPresenter *presenter, uint32_t slot_index, uint64_t generation,
+                                            uint64_t present_id) {
+    return hwsiGuarded([&] {
+        if (!presenter) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
+        }
+        const auto ring = presenter->state->ring;
+        return ring->notifySlotReady(slot_index, generation, present_id);
+    });
 }
 
 HwsiResult hwsi_presenter_drain(HwsiPresenter *presenter, uint64_t timeout_ns) {
-    if (!presenter || !presenter->ring) {
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    const HwsiResult rc = presenter->ring->drain(timeout_ns);
-    if (rc == HWSI_OK) {
-        std::lock_guard<std::mutex> lock(presenter->texMu);
-        DestroyOwnedTextures(presenter->retired);
-    }
-    return rc;
+    return hwsiGuarded([&] {
+        if (!presenter) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
+        }
+        const auto ring = presenter->state->ring;
+        return ring->drain(timeout_ns);
+    });
 }
 
-uint32_t hwsi_presenter_take_receipts(HwsiPresenter *presenter, HwsiPresentReceipt *out_receipts, uint32_t max_count) {
-    if (!presenter || !presenter->ring) {
-        return 0;
-    }
-    if (!out_receipts && max_count > 0) {
-        return 0;
-    }
-    return presenter->ring->takeReceipts(out_receipts, max_count);
+uint32_t hwsi_presenter_take_receipts(HwsiPresenter *presenter, HwsiPresentReceipt *out_receipts,
+                                      uint32_t max_count) {
+    uint32_t count = 0;
+    hwsiGuarded([&] {
+        if (presenter) {
+            count = presenter->state->ring->takeReceipts(out_receipts, max_count);
+        }
+        return HWSI_OK;
+    });
+    return count;
 }
 
 HwsiResult hwsi_presenter_get_stats(const HwsiPresenter *presenter, HwsiPresenterStats *out_stats) {
-    if (!presenter || !presenter->ring || !out_stats) {
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    const uint32_t struct_size = out_stats->struct_size;
-    *out_stats = presenter->ring->stats();
-    out_stats->struct_size = struct_size != 0 ? struct_size : static_cast<uint32_t>(sizeof(*out_stats));
-    return HWSI_OK;
+    return hwsiGuarded([&] {
+        if (!presenter) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
+        }
+        const auto stats = presenter->state->ring->stats();
+        return hedgehogwsi::copyPresenterStats(&stats, out_stats);
+    });
 }
 
 } // extern "C"

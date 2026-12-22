@@ -164,6 +164,10 @@ VkComputePipelineCreateInfo compute_info{};
 VkAllocationCallbacks callbacks{};
 VkPipeline output{};
 VkResult pipeline_result = VK_SUCCESS;
+VkResult present_result = VK_SUCCESS;
+const VkDeviceCreateInfo *expected_create = nullptr;
+const void *expected_tail = nullptr;
+int device_creates = 0;
 
 VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *, const VkAllocationCallbacks *,
                                               VkInstance *out) {
@@ -171,17 +175,105 @@ VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *, con
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice, const VkDeviceCreateInfo *,
+void check_filtered_create(const VkDeviceCreateInfo &info) {
+    CHECK(info.enabledExtensionCount == 1);
+    CHECK(info.ppEnabledExtensionNames[0] == expected_create->ppEnabledExtensionNames[0]);
+    const auto *original = static_cast<const VkBaseInStructure *>(expected_create->pNext);
+    auto *node = static_cast<const VkBaseInStructure *>(info.pNext);
+    while (original && original->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD) {
+        CHECK(node != nullptr);
+        if (!node) {
+            return;
+        }
+        CHECK(node != original);
+        CHECK(node->sType == original->sType);
+        if (node->sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO) {
+            const auto *group = reinterpret_cast<const VkDeviceGroupDeviceCreateInfo *>(node);
+            CHECK(group->pPhysicalDevices ==
+                  reinterpret_cast<const VkDeviceGroupDeviceCreateInfo *>(original)->pPhysicalDevices);
+            CHECK(group->physicalDeviceCount == 1);
+        }
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            CHECK(reinterpret_cast<const VkPhysicalDeviceFeatures2 *>(node)->features.robustBufferAccess);
+        }
+        node = node->pNext;
+        original = original->pNext;
+    }
+    CHECK(original != nullptr);
+    CHECK(node == expected_tail);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice, const VkDeviceCreateInfo *info,
                                             const VkAllocationCallbacks *, VkDevice *out) {
+    ++device_creates;
+    if (expected_create) {
+        check_filtered_create(*info);
+    } else if (expected_tail) {
+        CHECK(info->pNext == expected_tail);
+    }
+    for (auto *node = static_cast<const VkBaseInStructure *>(info->pNext); node; node = node->pNext) {
+        CHECK(node->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD);
+        if (node->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) {
+            CHECK(reinterpret_cast<const VkLayerDeviceCreateInfo *>(node)->u.pLayerInfo == nullptr);
+        }
+    }
     *out = reinterpret_cast<VkDevice>(&device_key);
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL features2(VkPhysicalDevice, VkPhysicalDeviceFeatures2 *features) {
+    features->features.robustBufferAccess = VK_TRUE;
+    for (auto *node = static_cast<VkBaseOutStructure *>(features->pNext); node; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            reinterpret_cast<VkPhysicalDeviceVulkan12Features *>(node)->timelineSemaphore = VK_TRUE;
+        }
+        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
+            reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures *>(node)->timelineSemaphore = VK_TRUE;
+        }
+    }
 }
 
 template <typename Handle>
 VKAPI_ATTR void VKAPI_CALL destroy(Handle, const VkAllocationCallbacks *) {}
 
-VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *) {
+VKAPI_ATTR VkResult VKAPI_CALL create_swapchain(VkDevice, const VkSwapchainCreateInfoKHR *info,
+                                               const VkAllocationCallbacks *, VkSwapchainKHR *out) {
+    // Recreating the same mode deliberately reuses the handle.
+    const std::uintptr_t id = info->presentMode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 2;
+#if VK_USE_64_BIT_PTR_DEFINES
+    *out = reinterpret_cast<VkSwapchainKHR>(id);
+#else
+    *out = id;
+#endif
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_swapchain(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks *) {}
+
+VKAPI_ATTR VkResult VKAPI_CALL acquire(VkDevice, VkSwapchainKHR, std::uint64_t timeout, VkSemaphore,
+                                       VkFence, std::uint32_t *out) {
+    CHECK(timeout == 0);
+    hwsi_sleep_until_ns(hwsi_now_ns() + 10000000);
+    *out = 0;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL acquire2(VkDevice, const VkAcquireNextImageInfoKHR *info, std::uint32_t *out) {
+    CHECK(info->timeout == 0);
+    *out = 0;
+    return VK_SUBOPTIMAL_KHR;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue, std::uint32_t, const VkSubmitInfo *, VkFence) {
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL present(VkQueue, const VkPresentInfoKHR *info) {
+    if (info->pResults && info->swapchainCount == 2) {
+        info->pResults[0] = present_result;
+        info->pResults[1] = VK_SUCCESS;
+    }
+    return present_result;
 }
 
 template <typename Info, Info *Expected>
@@ -210,6 +302,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instance_proc(VkInstance, const char *n
     if (std::strcmp(name, "vkCreateDevice") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(create_device);
     }
+    if (std::strcmp(name, "vkGetPhysicalDeviceFeatures2") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(features2);
+    }
     if (std::strcmp(name, "vkDestroyInstance") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(&destroy<VkInstance>);
     }
@@ -229,7 +324,22 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice, const char *name)
     if (std::strcmp(name, "vkDestroyDevice") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(&destroy<VkDevice>);
     }
-    if (std::strcmp(name, "vkGetDeviceQueue") == 0 || std::strcmp(name, "vkQueueSubmit") == 0) {
+    if (std::strcmp(name, "vkCreateSwapchainKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(create_swapchain);
+    }
+    if (std::strcmp(name, "vkDestroySwapchainKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(destroy_swapchain);
+    }
+    if (std::strcmp(name, "vkAcquireNextImageKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(acquire);
+    }
+    if (std::strcmp(name, "vkAcquireNextImage2KHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(acquire2);
+    }
+    if (std::strcmp(name, "vkQueueSubmit") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(submit);
+    }
+    if (std::strcmp(name, "vkGetDeviceQueue") == 0) {
         return unused;
     }
     return nullptr;
@@ -268,6 +378,16 @@ VkDevice make_device(PFN_vkGetInstanceProcAddr gipa, VkInstance instance) {
     return device;
 }
 
+VkSwapchainKHR make_swapchain(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, VkPresentModeKHR mode) {
+    auto create = reinterpret_cast<PFN_vkCreateSwapchainKHR>(gdpa(device, "vkCreateSwapchainKHR"));
+    VkSwapchainCreateInfoKHR info{};
+    info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    info.presentMode = mode;
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    CHECK(create && create(device, &info, nullptr, &swapchain) == VK_SUCCESS);
+    return swapchain;
+}
+
 void exercise_pipelines(VkInstance instance, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
                         PFN_vkGetDeviceProcAddr gdpa) {
     auto graphics = gdpa(device, "vkCreateGraphicsPipelines");
@@ -281,6 +401,9 @@ void exercise_pipelines(VkInstance instance, VkDevice device, PFN_vkGetInstanceP
     }
     VkPresentInfoKHR info{};
     info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    const auto swapchain = make_swapchain(device, gdpa, VK_PRESENT_MODE_FIFO_KHR);
+    info.swapchainCount = 1;
+    info.pSwapchains = &swapchain;
     auto queue = reinterpret_cast<VkQueue>(device);
     pipeline_result = VK_SUCCESS;
     CHECK(reinterpret_cast<PFN_vkCreateGraphicsPipelines>(graphics)(
@@ -292,6 +415,7 @@ void exercise_pipelines(VkInstance instance, VkDevice device, PFN_vkGetInstanceP
         CHECK(create(device, VK_NULL_HANDLE, 1, &compute_info, &callbacks, &output) == result);
         CHECK(submit_present(queue, &info) == VK_SUCCESS);
     }
+    reinterpret_cast<PFN_vkDestroySwapchainKHR>(gdpa(device, "vkDestroySwapchainKHR"))(device, swapchain, nullptr);
 }
 
 void test_pipeline_dispatch(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
@@ -304,6 +428,7 @@ void test_pipeline_dispatch(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcA
     }
     VkDevice device = make_device(gipa, instance);
     if (device) {
+        CHECK(gdpa(device, "vkAntiLagUpdateAMD") == nullptr);
         exercise_pipelines(instance, device, gipa, gdpa);
         reinterpret_cast<PFN_vkDestroyDevice>(gdpa(device, "vkDestroyDevice"))(device, nullptr);
         const auto json = read_file(path);
@@ -318,6 +443,186 @@ void test_pipeline_dispatch(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcA
         std::remove(path);
     }
     reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"))(instance, nullptr);
+}
+
+enum class Position { Absent, Head, Middle, Tail, Unknown, InvalidLink };
+
+void exercise_chain(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa,
+                    Position position) {
+    const auto physical = reinterpret_cast<VkPhysicalDevice>(instance);
+    VkLayerDeviceLink link{};
+    link.pfnNextGetInstanceProcAddr = instance_proc;
+    link.pfnNextGetDeviceProcAddr = device_proc;
+    VkLayerDeviceCreateInfo loader{};
+    loader.sType = VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO;
+    loader.function = VK_LAYER_LINK_INFO;
+    loader.u.pLayerInfo = &link;
+    VkPhysicalDeviceTimelineSemaphoreFeatures unknown{};
+    unknown.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    VkPhysicalDeviceAntiLagFeaturesAMD anti{};
+    anti.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD;
+    anti.antiLag = VK_TRUE;
+    VkPhysicalDeviceFeatures2 features{};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.features.robustBufferAccess = VK_TRUE;
+    features.pNext = &anti;
+    const VkDeviceGroupDeviceCreateInfo group{VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO,
+                                             &features, 1, &physical};
+    const char *extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_AMD_ANTI_LAG_EXTENSION_NAME};
+    VkDeviceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    info.pNext = &loader;
+    info.enabledExtensionCount = 2;
+    info.ppEnabledExtensionNames = extensions;
+    switch (position) {
+    case Position::Absent:
+        loader.pNext = &unknown;
+        break;
+    case Position::Head:
+        info.pNext = &anti;
+        anti.pNext = &loader;
+        break;
+    case Position::Middle:
+        loader.pNext = &group;
+        anti.pNext = &unknown;
+        break;
+    case Position::Tail:
+        loader.pNext = &group;
+        break;
+    case Position::Unknown:
+        loader.pNext = &unknown;
+        unknown.pNext = &anti;
+        break;
+    case Position::InvalidLink:
+        link.pfnNextGetDeviceProcAddr = nullptr;
+        break;
+    }
+
+    const int before = device_creates;
+    expected_create = position == Position::Absent ? nullptr : &info;
+    expected_tail = position == Position::Absent ? info.pNext : anti.pNext;
+    VkDevice device = VK_NULL_HANDLE;
+    auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(instance, "vkCreateDevice"));
+    const auto result = create(physical, &info, nullptr, &device);
+    expected_create = nullptr;
+    expected_tail = nullptr;
+    CHECK(info.enabledExtensionCount == 2);
+    CHECK(features.pNext == &anti);
+    CHECK(group.pNext == &features);
+    if (position == Position::InvalidLink) {
+        CHECK(result == VK_ERROR_INITIALIZATION_FAILED);
+        CHECK(device_creates == before);
+        CHECK(loader.u.pLayerInfo == &link);
+        return;
+    }
+    if (position == Position::Unknown) {
+        CHECK(result == VK_ERROR_FEATURE_NOT_PRESENT);
+        CHECK(device_creates == before);
+        CHECK(unknown.pNext == &anti);
+        CHECK(loader.u.pLayerInfo == &link);
+        return;
+    }
+    CHECK(result == VK_SUCCESS);
+    CHECK(device_creates == before + 1);
+    if (position == Position::Middle || position == Position::Tail) {
+        CHECK(loader.u.pLayerInfo == &link);
+    } else {
+        CHECK(loader.u.pLayerInfo == nullptr);
+    }
+    CHECK(gdpa(device, "vkAntiLagUpdateAMD") != nullptr);
+    reinterpret_cast<PFN_vkDestroyDevice>(gdpa(device, "vkDestroyDevice"))(device, nullptr);
+}
+
+void test_chains(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    auto instance = make_instance(gipa);
+    for (auto position : {Position::Absent, Position::Head, Position::Middle, Position::Tail,
+                          Position::Unknown, Position::InvalidLink}) {
+        exercise_chain(instance, gipa, gdpa, position);
+    }
+    VkPhysicalDeviceAntiLagFeaturesAMD anti{};
+    anti.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD;
+    VkPhysicalDeviceVulkan12Features prefix{};
+    prefix.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    prefix.pNext = &anti;
+    VkPhysicalDeviceFeatures2 features{};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &prefix;
+    auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(instance, "vkGetPhysicalDeviceFeatures2"));
+    query(reinterpret_cast<VkPhysicalDevice>(instance), &features);
+    CHECK(features.features.robustBufferAccess == VK_TRUE);
+    CHECK(prefix.timelineSemaphore == VK_TRUE);
+    CHECK(prefix.pNext == &anti);
+    CHECK(anti.antiLag == VK_TRUE);
+
+    VkPhysicalDeviceTimelineSemaphoreFeatures unknown{};
+    unknown.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    unknown.pNext = &anti;
+    features.pNext = &unknown;
+    query(reinterpret_cast<VkPhysicalDevice>(instance), &features);
+    CHECK(unknown.pNext == &anti);
+    CHECK(unknown.timelineSemaphore == VK_TRUE);
+    CHECK(anti.antiLag == VK_FALSE);
+    reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"))(instance, nullptr);
+}
+
+void exercise_dual_swapchains(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, const VkSwapchainKHR *chains) {
+    auto first = reinterpret_cast<PFN_vkAcquireNextImageKHR>(gdpa(device, "vkAcquireNextImageKHR"));
+    auto second = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(gdpa(device, "vkAcquireNextImage2KHR"));
+    auto send = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
+    auto show = reinterpret_cast<PFN_vkQueuePresentKHR>(gdpa(device, "vkQueuePresentKHR"));
+    auto queue = reinterpret_cast<VkQueue>(device);
+    std::uint32_t indices[2]{};
+    VkAcquireNextImageInfoKHR acquire_info{};
+    acquire_info.sType = VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR;
+    acquire_info.swapchain = chains[1];
+    CHECK(first(device, chains[0], 0, VK_NULL_HANDLE, VK_NULL_HANDLE, indices) == VK_SUCCESS);
+    CHECK(send(queue, 0, nullptr, VK_NULL_HANDLE) == VK_SUCCESS);
+    CHECK(second(device, &acquire_info, indices + 1) == VK_SUBOPTIMAL_KHR);
+    VkResult results[2]{};
+    VkPresentInfoKHR batch{};
+    batch.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    batch.swapchainCount = 2;
+    batch.pSwapchains = chains;
+    batch.pImageIndices = indices;
+    batch.pResults = results;
+    CHECK(show(queue, &batch) == VK_SUCCESS);
+    present_result = VK_ERROR_OUT_OF_DATE_KHR;
+    CHECK(show(queue, &batch) == VK_ERROR_OUT_OF_DATE_KHR);
+    present_result = VK_SUCCESS;
+}
+
+void test_dual_swapchains(PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    const char *path = "hwsi_layer_dual_telemetry.json";
+    EnvGuard telemetry("HEDGEHOGWSI_LAYER_TELEMETRY", path);
+    EnvGuard acquire_on("HEDGEHOGWSI_LAYER_ACQUIRE_PACING", "1");
+    std::remove(path);
+    auto instance = make_instance(gipa);
+    auto device = make_device(gipa, instance);
+    const VkSwapchainKHR chains[] = {make_swapchain(device, gdpa, VK_PRESENT_MODE_FIFO_KHR),
+                                     make_swapchain(device, gdpa, VK_PRESENT_MODE_IMMEDIATE_KHR)};
+    exercise_dual_swapchains(device, gdpa, chains);
+    auto release = reinterpret_cast<PFN_vkDestroySwapchainKHR>(gdpa(device, "vkDestroySwapchainKHR"));
+    release(device, chains[1], nullptr);
+    const auto immediate = read_file(path);
+    CHECK(immediate.find("\"acquire_count\":1,") != std::string::npos);
+    CHECK(immediate.find("\"present_count\":2,") != std::string::npos);
+    CHECK(immediate.find("\"submit_count\":0,") != std::string::npos);
+    CHECK(immediate.find("\"fifo_frame_count\":0,") != std::string::npos);
+    CHECK(immediate.find("\"current_delay_ns\":0,") != std::string::npos);
+    auto recreated = make_swapchain(device, gdpa, VK_PRESENT_MODE_IMMEDIATE_KHR);
+    CHECK(recreated == chains[1]);
+    release(device, recreated, nullptr);
+    CHECK(read_file(path).find("\"present_count\":0,") != std::string::npos);
+    release(device, chains[0], nullptr);
+    reinterpret_cast<PFN_vkDestroyDevice>(gdpa(device, "vkDestroyDevice"))(device, nullptr);
+    const auto fifo = read_file(path);
+    CHECK(fifo.find("\"acquire_count\":1,") != std::string::npos);
+    CHECK(fifo.find("\"present_count\":1,") != std::string::npos);
+    CHECK(fifo.find("\"submit_count\":1,") != std::string::npos);
+    CHECK(fifo.find("\"fifo_frame_count\":1,") != std::string::npos);
+    CHECK(fifo.find("\"current_delay_ns\":1500000,") != std::string::npos);
+    reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"))(instance, nullptr);
+    std::remove(path);
 }
 
 } // namespace mock_driver
@@ -336,6 +641,8 @@ void check_negotiate_symbols(void *library) {
         return;
     }
 
+    mock_driver::test_chains(gipa, gdpa);
+    mock_driver::test_dual_swapchains(gipa, gdpa);
     mock_driver::test_pipeline_dispatch(gipa, gdpa);
 
     VkNegotiateLayerInterface negotiated{};
@@ -619,11 +926,16 @@ void test_acquire_pacing_is_opt_in() {
     hwsi_layer::PacerSession session;
     seed_fifo_stall(session);
     CHECK(session.snapshot().current_delay_ns == 1500000);
-    CHECK(session.maybe_acquire_pace() == 0);
+    CHECK(session.maybe_acquire_pace(UINT64_MAX) == 0);
 
+    EnvGuard malformed("HEDGEHOGWSI_LAYER_ACQUIRE_PACING", "10");
+    CHECK(session.maybe_acquire_pace(UINT64_MAX) == 0);
     EnvGuard acquire_on("HEDGEHOGWSI_LAYER_ACQUIRE_PACING", "1");
-    const std::uint64_t slept = session.maybe_acquire_pace();
-    CHECK(slept >= 500000ull);
+    CHECK(session.maybe_acquire_pace(0) == 0);
+    CHECK(session.maybe_acquire_pace(10000000) == 0);
+    CHECK(session.maybe_acquire_pace(UINT64_MAX) >= 500000ull);
+    EnvGuard pacing_off("HEDGEHOGWSI_LAYER_PACING", "0");
+    CHECK(session.maybe_acquire_pace(UINT64_MAX) == 0);
 }
 
 void test_telemetry_json() {

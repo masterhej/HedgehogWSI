@@ -10,8 +10,8 @@ extern "C" {
 #endif
 
 #define HWSI_VERSION_MAJOR 0u
-#define HWSI_VERSION_MINOR 5u
-#define HWSI_VERSION_PATCH 1u
+#define HWSI_VERSION_MINOR 6u
+#define HWSI_VERSION_PATCH 0u
 
 #if defined(_WIN32)
 #  if defined(HWSI_BUILDING_SHARED)
@@ -38,6 +38,7 @@ typedef enum HwsiResult {
     HWSI_ERROR_INVALID_STATE = -4,
     HWSI_ERROR_CANCELLED = -5,
     HWSI_ERROR_DEVICE_LOST = -6,
+    HWSI_ERROR_INTERNAL = -7,
     HWSI_RESULT_MAX_ENUM = 0x7FFFFFFF
 } HwsiResult;
 

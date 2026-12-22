@@ -12,6 +12,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <pthread/qos.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -21,29 +22,24 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <unordered_map>
+#include <vector>
 
 constexpr uint64_t kScrollDuplicateWindowNs = 1000000ull;
 
-struct HwsiInput;
-
-struct GcRuntime {
-    std::atomic<bool> alive{true};
-    HwsiInput *self = nullptr;
-    dispatch_queue_t queue = nullptr;
+struct GcBinding {
+    GCMouse *mouse = nil;
+    dispatch_queue_t previous_queue = nullptr;
 };
 
 struct HwsiInput {
-    HwsiMouseMode requested = HWSI_MOUSE_MODE_AUTO;
     HwsiMouseMode active = HWSI_MOUSE_MODE_CGEVENT;
     bool disable_coalescing = true;
-    bool captured = false;
-    bool saved_valid = false;
-    BOOL saved_coalescing = YES;
     bool has_last_scroll = false;
     float last_sx = 0.f;
     float last_sy = 0.f;
     uint64_t last_scroll_ns = 0;
-    // 0 while uncaptured. Otherwise the generation published by the latest BeginCapture.
+    // 0 while uncaptured. Otherwise the generation published at capture start.
     std::atomic<uint64_t> active_capture_gen{0};
     // Monotonic. Never reused, and never written back to 0 on uncapture.
     std::atomic<uint64_t> next_capture_gen{1};
@@ -52,12 +48,10 @@ struct HwsiInput {
     double acc_y = 0;
     double acc_sx = 0;
     double acc_sy = 0;
+    std::unordered_map<const GcBinding *, uint32_t> held_buttons;
     uint32_t buttons = 0;
     uint32_t changes = 0;
     uint64_t last_event_ns = 0;
-    std::shared_ptr<GcRuntime> life;
-    id connectObs = nil;
-    id disconnectObs = nil;
 };
 
 struct HwsiActivityToken {
@@ -65,6 +59,24 @@ struct HwsiActivityToken {
 };
 
 namespace {
+
+// Keep exception specifications compatible with the public C declarations.
+// All potentially throwing entry points and dispatch blocks use this boundary.
+template <typename Fn>
+static HwsiResult InputBoundary(const Fn &fn) noexcept {
+    try {
+        @try {
+            return fn();
+        } @catch (id exception) {
+            (void)exception;
+            return HWSI_ERROR_INVALID_STATE;
+        }
+    } catch (const std::bad_alloc &) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return HWSI_ERROR_INVALID_STATE;
+    }
+}
 
 static uint64_t SteadyNowNs() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -99,7 +111,7 @@ static uint64_t SteadyNsFromMediaTime(double media_seconds) {
 }
 
 static uint64_t EventTimeNs(NSTimeInterval timestamp) {
-    if (timestamp <= 0.0) {
+    if (!std::isfinite(timestamp) || timestamp <= 0.0) {
         return SteadyNowNs();
     }
     return SteadyNsFromMediaTime(timestamp);
@@ -112,12 +124,20 @@ static HwsiMouseMode ResolveMode(HwsiMouseMode mode) {
     return mode;
 }
 
-static void RestoreCoalescing(HwsiInput *input) {
-    if (!input->saved_valid) {
-        return;
+static void UpdateCoalescing(bool capture) {
+    static std::mutex mutex;
+    static std::size_t clients = 0;
+    static BOOL saved = YES;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (capture) {
+        if (clients == 0) {
+            saved = [NSEvent isMouseCoalescingEnabled];
+            [NSEvent setMouseCoalescingEnabled:NO];
+        }
+        ++clients;
+    } else if (clients && --clients == 0) {
+        [NSEvent setMouseCoalescingEnabled:saved];
     }
-    [NSEvent setMouseCoalescingEnabled:input->saved_coalescing];
-    input->saved_valid = false;
 }
 
 static void ClearMotionLocked(HwsiInput *input) {
@@ -125,12 +145,14 @@ static void ClearMotionLocked(HwsiInput *input) {
     input->acc_y = 0;
     input->acc_sx = 0;
     input->acc_sy = 0;
+    input->held_buttons.clear();
     input->buttons = 0;
     input->changes = 0;
     input->has_last_scroll = false;
     input->last_sx = 0.f;
     input->last_sy = 0.f;
     input->last_scroll_ns = 0;
+    input->last_event_ns = 0;
 }
 
 static uint64_t NextCaptureGeneration(HwsiInput *input) {
@@ -141,30 +163,20 @@ static uint64_t NextCaptureGeneration(HwsiInput *input) {
     return generation;
 }
 
-static void EndCapture(HwsiInput *input) {
-    {
-        std::lock_guard<std::mutex> lock(input->mu);
-        input->active_capture_gen.store(0, std::memory_order_release);
-        ClearMotionLocked(input);
+static HwsiResult SetCapture(HwsiInput *input, bool capture) {
+    std::lock_guard<std::mutex> lock(input->mu);
+    if ((input->active_capture_gen.load(std::memory_order_relaxed) != 0) == capture) {
+        return HWSI_OK;
     }
-    input->captured = false;
-    RestoreCoalescing(input);
-}
-
-static void BeginCapture(HwsiInput *input) {
-    const uint64_t generation = NextCaptureGeneration(input);
-    {
-        std::lock_guard<std::mutex> lock(input->mu);
-        ClearMotionLocked(input);
-        input->active_capture_gen.store(generation, std::memory_order_release);
+    if (capture && input->disable_coalescing) {
+        UpdateCoalescing(true);
     }
-    input->captured = true;
-    if (!input->disable_coalescing) {
-        return;
+    ClearMotionLocked(input);
+    input->active_capture_gen.store(capture ? NextCaptureGeneration(input) : 0, std::memory_order_release);
+    if (!capture && input->disable_coalescing) {
+        UpdateCoalescing(false);
     }
-    input->saved_coalescing = [NSEvent isMouseCoalescingEnabled];
-    input->saved_valid = true;
-    [NSEvent setMouseCoalescingEnabled:NO];
+    return HWSI_OK;
 }
 
 static bool GenerationActive(const HwsiInput *input, uint64_t generation) {
@@ -226,221 +238,228 @@ static void NoteScroll(HwsiInput *input, float x, float y, uint64_t generation) 
     input->last_event_ns = now;
 }
 
-static void NoteButton(HwsiInput *input, uint32_t bit, bool pressed, uint64_t generation) {
-    if (bit == 0 || generation == 0) {
+// Disconnecting a mouse releases only the buttons held by that mouse.
+static void UpdateButtonsLocked(HwsiInput *input) {
+    uint32_t next = 0;
+    for (const auto &held : input->held_buttons) {
+        next |= held.second;
+    }
+    if (next == input->buttons) {
         return;
     }
+    input->changes |= input->buttons ^ next;
+    input->buttons = next;
+    input->last_event_ns = SteadyNowNs();
+}
+
+static void NoteButton(HwsiInput *input, const GcBinding *source, uint32_t bit, bool pressed,
+                       uint64_t generation) {
     std::lock_guard<std::mutex> lock(input->mu);
     if (!GenerationActive(input, generation)) {
         return;
     }
-    const uint32_t mask = input->buttons;
-    const uint32_t next = pressed ? (mask | bit) : (mask & ~bit);
-    if (next == mask) {
-        return;
-    }
-    input->buttons = next;
-    input->changes |= bit;
-    input->last_event_ns = SteadyNowNs();
+    auto &held = input->held_buttons[source];
+    held = pressed ? (held | bit) : (held & ~bit);
+    UpdateButtonsLocked(input);
 }
 
-static uint64_t LoadActiveGen(const std::shared_ptr<GcRuntime> &life) {
-    if (!life || !life->alive.load(std::memory_order_acquire) || life->self == nullptr) {
-        return 0;
-    }
-    return life->self->active_capture_gen.load(std::memory_order_acquire);
-}
+// The serial handler queue owns the registry and the observer tokens. A
+// synchronous removal drains earlier callbacks before an input is deleted.
+// Blocks retain no input pointers and an old observer cannot affect a new run.
+struct GcDispatcher {
+    dispatch_queue_t queue = nullptr;
+    std::vector<HwsiInput *> clients;
+    std::vector<std::shared_ptr<GcBinding>> bound;
+    id connect = nil;
+    id disconnect = nil;
+    uint64_t epoch = 0;
 
-static void BindMove(const std::shared_ptr<GcRuntime> &runtime, GCMouseInput *mouse_input) {
-    if (!mouse_input) {
-        return;
-    }
-    std::shared_ptr<GcRuntime> life = runtime;
-    mouse_input.mouseMovedHandler = ^(GCMouseInput *, float dx, float dy) {
-        const uint64_t generation = LoadActiveGen(life);
-        if (generation == 0 || life->self == nullptr) {
-            return;
+    GcDispatcher() {
+        auto attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        queue = dispatch_queue_create("com.hedgehogwsi.input.gcmouse", attr);
+        if (queue) {
+            dispatch_queue_set_specific(queue, this, this, nullptr);
         }
-        NoteMove(life->self, dx, dy, generation);
-    };
+    }
+};
+
+template <typename Fn>
+static HwsiResult OnGcQueue(GcDispatcher *dispatcher, const Fn &fn) noexcept {
+    if (dispatch_get_specific(dispatcher) == dispatcher) {
+        return InputBoundary(fn);
+    }
+    __block HwsiResult result = HWSI_ERROR_INVALID_STATE;
+    dispatch_sync(dispatcher->queue, ^{
+        result = InputBoundary(fn);
+    });
+    return result;
 }
 
-static void BindScroll(const std::shared_ptr<GcRuntime> &runtime, GCMouseInput *mouse_input) {
-    if (!mouse_input || !mouse_input.scroll) {
-        return;
-    }
-    std::shared_ptr<GcRuntime> life = runtime;
-    mouse_input.scroll.valueChangedHandler = ^(GCControllerDirectionPad *, float x, float y) {
-        const uint64_t generation = LoadActiveGen(life);
-        if (generation == 0 || life->self == nullptr) {
-            return;
+template <typename Fn>
+static void Deliver(GcDispatcher *dispatcher, const std::weak_ptr<GcBinding> &binding, const Fn &fn) noexcept {
+    OnGcQueue(dispatcher, [&] {
+        const auto source = binding.lock();
+        if (!source) {
+            return HWSI_OK;
         }
-        NoteScroll(life->self, x, y, generation);
-    };
+        for (auto *input : dispatcher->clients) {
+            const auto generation = input->active_capture_gen.load(std::memory_order_acquire);
+            if (generation) {
+                fn(input, generation, source.get());
+            }
+        }
+        return HWSI_OK;
+    });
 }
 
-static void BindOneButton(GCControllerButtonInput *button, const std::shared_ptr<GcRuntime> &runtime, uint32_t bit) {
-    if (!button) {
-        return;
-    }
-    std::shared_ptr<GcRuntime> life = runtime;
+static void BindOneButton(GcDispatcher *dispatcher, std::weak_ptr<GcBinding> binding,
+                          GCControllerButtonInput *button, uint32_t bit) {
     button.pressedChangedHandler = ^(GCControllerButtonInput *, float, BOOL pressed) {
-        const uint64_t generation = LoadActiveGen(life);
-        if (generation == 0 || life->self == nullptr) {
-            return;
-        }
-        NoteButton(life->self, bit, static_cast<bool>(pressed), generation);
+        Deliver(dispatcher, binding, [&](HwsiInput *input, uint64_t generation, const GcBinding *source) {
+            NoteButton(input, source, bit, static_cast<bool>(pressed), generation);
+        });
     };
 }
 
-static void BindButtons(const std::shared_ptr<GcRuntime> &runtime, GCMouseInput *mouse_input) {
-    if (!mouse_input) {
-        return;
-    }
-    BindOneButton(mouse_input.leftButton, runtime, 1u);
-    BindOneButton(mouse_input.rightButton, runtime, 2u);
-    BindOneButton(mouse_input.middleButton, runtime, 4u);
+static auto FindBinding(GcDispatcher *dispatcher, GCMouse *mouse) {
+    auto &bound = dispatcher->bound;
+    return std::find_if(bound.begin(), bound.end(), [mouse](const auto &entry) {
+        return entry->mouse == mouse;
+    });
 }
 
-static void BindMouse(const std::shared_ptr<GcRuntime> &runtime, GCMouse *mouse) {
+static void BindMouse(GcDispatcher *dispatcher, GCMouse *mouse) {
+    GCMouseInput *source = mouse.mouseInput;
+    if (!source || FindBinding(dispatcher, mouse) != dispatcher->bound.end()) {
+        return;
+    }
+    auto entry = std::make_shared<GcBinding>();
+    entry->mouse = mouse;
+    entry->previous_queue = mouse.handlerQueue;
+    dispatcher->bound.push_back(entry);
+    const std::weak_ptr<GcBinding> binding = entry;
+    mouse.handlerQueue = dispatcher->queue;
+    source.mouseMovedHandler = ^(GCMouseInput *, float dx, float dy) {
+        Deliver(dispatcher, binding, [&](HwsiInput *input, uint64_t generation, const GcBinding *) {
+            NoteMove(input, dx, dy, generation);
+        });
+    };
+    source.scroll.valueChangedHandler = ^(GCControllerDirectionPad *, float x, float y) {
+        Deliver(dispatcher, binding, [&](HwsiInput *input, uint64_t generation, const GcBinding *) {
+            NoteScroll(input, x, y, generation);
+        });
+    };
+    BindOneButton(dispatcher, binding, source.leftButton, 1u);
+    BindOneButton(dispatcher, binding, source.rightButton, 2u);
+    BindOneButton(dispatcher, binding, source.middleButton, 4u);
+}
+
+static void UnbindMouse(GcDispatcher *dispatcher, GCMouse *mouse) {
+    auto it = FindBinding(dispatcher, mouse);
+    if (it == dispatcher->bound.end()) {
+        return;
+    }
+    for (auto *input : dispatcher->clients) {
+        std::lock_guard<std::mutex> lock(input->mu);
+        if (input->held_buttons.erase(it->get())) {
+            UpdateButtonsLocked(input);
+        }
+    }
+    dispatch_queue_t previous = (*it)->previous_queue;
+    dispatcher->bound.erase(it);
+    GCMouseInput *source = mouse.mouseInput;
+    source.mouseMovedHandler = nil;
+    source.scroll.valueChangedHandler = nil;
+    source.leftButton.pressedChangedHandler = nil;
+    source.rightButton.pressedChangedHandler = nil;
+    source.middleButton.pressedChangedHandler = nil;
+    mouse.handlerQueue = previous ? previous : dispatch_get_main_queue();
+}
+
+static void MouseConnection(GcDispatcher *dispatcher, uint64_t epoch, GCMouse *mouse, bool connected) {
     if (!mouse) {
         return;
     }
-    mouse.handlerQueue = runtime->queue;
-    if (!mouse.mouseInput) {
-        return;
-    }
-    BindMove(runtime, mouse.mouseInput);
-    BindScroll(runtime, mouse.mouseInput);
-    BindButtons(runtime, mouse.mouseInput);
+    dispatch_async(dispatcher->queue, ^{
+        InputBoundary([&] {
+            if (epoch != dispatcher->epoch) {
+                return HWSI_OK;
+            }
+            if (connected) {
+                BindMouse(dispatcher, mouse);
+            } else {
+                UnbindMouse(dispatcher, mouse);
+            }
+            return HWSI_OK;
+        });
+    });
 }
 
-static void ClearMouseHandlers(GCMouseInput *mouse_input) {
-    if (!mouse_input) {
-        return;
+static void StopDispatcher(GcDispatcher *dispatcher) {
+    ++dispatcher->epoch;
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    if (dispatcher->connect) {
+        [center removeObserver:dispatcher->connect];
+        dispatcher->connect = nil;
     }
-    mouse_input.mouseMovedHandler = nil;
-    if (mouse_input.scroll) {
-        mouse_input.scroll.valueChangedHandler = nil;
+    if (dispatcher->disconnect) {
+        [center removeObserver:dispatcher->disconnect];
+        dispatcher->disconnect = nil;
     }
-    if (mouse_input.leftButton) {
-        mouse_input.leftButton.pressedChangedHandler = nil;
-    }
-    if (mouse_input.rightButton) {
-        mouse_input.rightButton.pressedChangedHandler = nil;
-    }
-    if (mouse_input.middleButton) {
-        mouse_input.middleButton.pressedChangedHandler = nil;
+    while (!dispatcher->bound.empty()) {
+        GCMouse *mouse = dispatcher->bound.back()->mouse;
+        UnbindMouse(dispatcher, mouse);
     }
 }
 
-static void UnbindMouse(GCMouse *mouse) {
-    if (!mouse) {
-        return;
+static HwsiResult StartDispatcher(GcDispatcher *dispatcher) {
+    const auto epoch = ++dispatcher->epoch;
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    dispatcher->connect = [center addObserverForName:GCMouseDidConnectNotification
+                                             object:nil queue:nil usingBlock:^(NSNotification *note) {
+        MouseConnection(dispatcher, epoch, (GCMouse *)note.object, true);
+    }];
+    dispatcher->disconnect = [center addObserverForName:GCMouseDidDisconnectNotification
+                                                object:nil queue:nil usingBlock:^(NSNotification *note) {
+        MouseConnection(dispatcher, epoch, (GCMouse *)note.object, false);
+    }];
+    if (!dispatcher->connect || !dispatcher->disconnect) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
     }
-    ClearMouseHandlers(mouse.mouseInput);
-    mouse.handlerQueue = dispatch_get_main_queue();
-}
-
-static void UnbindAllMice() {
     for (GCMouse *mouse in GCMouse.mice) {
-        UnbindMouse(mouse);
+        BindMouse(dispatcher, mouse);
     }
-    UnbindMouse(GCMouse.current);
+    BindMouse(dispatcher, GCMouse.current);
+    return HWSI_OK;
 }
 
-static void EnqueueBind(const std::shared_ptr<GcRuntime> &runtime, GCMouse *mouse) {
-    if (!runtime || !mouse || !runtime->alive.load() || !runtime->queue) {
-        return;
+static HwsiResult RegisterMouse(HwsiInput *input, bool add) {
+    // A notification already in flight can outlive the final client.
+    static auto *const dispatcher = new GcDispatcher();
+    if (!dispatcher->queue) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
     }
-    std::shared_ptr<GcRuntime> life = runtime;
-    GCMouse *held = mouse;
-    dispatch_async(life->queue, ^{
-        if (!life->alive.load() || life->self == nullptr) {
-            return;
+    return OnGcQueue(dispatcher, [input, add] {
+        auto &clients = dispatcher->clients;
+        if (add) {
+            clients.push_back(input);
+            if (clients.size() == 1) {
+                const auto result = InputBoundary([] { return StartDispatcher(dispatcher); });
+                if (result != HWSI_OK) {
+                    clients.pop_back();
+                    StopDispatcher(dispatcher);
+                }
+                return result;
+            }
+        } else {
+            clients.erase(std::remove(clients.begin(), clients.end(), input), clients.end());
+            if (clients.empty()) {
+                StopDispatcher(dispatcher);
+            }
         }
-        BindMouse(life, held);
+        return HWSI_OK;
     });
-}
-
-static void EnqueueUnbind(const std::shared_ptr<GcRuntime> &runtime, GCMouse *mouse) {
-    if (!runtime || !mouse || !runtime->queue) {
-        return;
-    }
-    std::shared_ptr<GcRuntime> life = runtime;
-    GCMouse *held = mouse;
-    dispatch_async(life->queue, ^{
-        if (!life->alive.load()) {
-            return;
-        }
-        UnbindMouse(held);
-    });
-}
-
-static void InstallObservers(HwsiInput *input) {
-    std::shared_ptr<GcRuntime> runtime = input->life;
-    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    input->connectObs = [center addObserverForName:GCMouseDidConnectNotification
-                                            object:nil
-                                             queue:nil
-                                        usingBlock:^(NSNotification *note) {
-        EnqueueBind(runtime, (GCMouse *)note.object);
-    }];
-    input->disconnectObs = [center addObserverForName:GCMouseDidDisconnectNotification
-                                              object:nil
-                                               queue:nil
-                                          usingBlock:^(NSNotification *note) {
-        EnqueueUnbind(runtime, (GCMouse *)note.object);
-    }];
-}
-
-static void RemoveObservers(HwsiInput *input) {
-    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    if (input->connectObs) {
-        [center removeObserver:input->connectObs];
-        input->connectObs = nil;
-    }
-    if (input->disconnectObs) {
-        [center removeObserver:input->disconnectObs];
-        input->disconnectObs = nil;
-    }
-}
-
-static bool StartGcMouse(HwsiInput *input) {
-    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    input->life->queue = dispatch_queue_create("com.hedgehogwsi.input.gcmouse", attr);
-    if (!input->life->queue) {
-        return false;
-    }
-    InstallObservers(input);
-    std::shared_ptr<GcRuntime> life = input->life;
-    dispatch_sync(life->queue, ^{
-        if (!life->alive.load(std::memory_order_acquire)) {
-            return;
-        }
-        for (GCMouse *mouse in GCMouse.mice) {
-            BindMouse(life, mouse);
-        }
-        BindMouse(life, GCMouse.current);
-    });
-    return true;
-}
-
-static void ShutdownGcRuntime(const std::shared_ptr<GcRuntime> &life) {
-    if (!life) {
-        return;
-    }
-    life->alive.store(false);
-    if (!life->queue) {
-        life->self = nullptr;
-        return;
-    }
-    dispatch_sync(life->queue, ^{
-        life->self = nullptr;
-        UnbindAllMice();
-    });
-    dispatch_sync(life->queue, ^{});
 }
 
 static bool CopyDeltas(CGEventRef event, HwsiRawMouseSample *out_sample) {
@@ -564,20 +583,16 @@ static bool ConfigAccepted(const HwsiInputConfig *cfg) {
 }
 
 static HwsiResult CreateInput(const HwsiInputConfig *cfg, HwsiInput **out_input) {
-    HwsiInput *input = new (std::nothrow) HwsiInput();
-    if (!input) {
-        return HWSI_ERROR_OUT_OF_MEMORY;
-    }
-    input->requested = cfg->mode;
+    auto input = std::make_unique<HwsiInput>();
     input->active = ResolveMode(cfg->mode);
     input->disable_coalescing = cfg->disable_mouse_coalescing_on_capture;
-    input->life = std::make_shared<GcRuntime>();
-    input->life->self = input;
-    if (input->active == HWSI_MOUSE_MODE_GCMOUSE && !StartGcMouse(input)) {
-        hwsi_input_destroy(input);
-        return HWSI_ERROR_OUT_OF_MEMORY;
+    if (input->active == HWSI_MOUSE_MODE_GCMOUSE) {
+        const auto result = RegisterMouse(input.get(), true);
+        if (result != HWSI_OK) {
+            return result;
+        }
     }
-    *out_input = input;
+    *out_input = input.release();
     return HWSI_OK;
 }
 
@@ -625,36 +640,25 @@ HwsiResult hwsi_input_create(const HwsiInputConfig *cfg, HwsiInput **out_input) 
         return HWSI_ERROR_INVALID_ARGUMENT;
     }
     *out_input = nullptr;
-    return CreateInput(cfg, out_input);
+    return InputBoundary([&] { return CreateInput(cfg, out_input); });
 }
 
 void hwsi_input_destroy(HwsiInput *input) {
     if (!input) {
         return;
     }
-    EndCapture(input);
-    std::shared_ptr<GcRuntime> life = input->life;
-    RemoveObservers(input);
-    ShutdownGcRuntime(life);
-    if (life) {
-        life->self = nullptr;
+    std::unique_ptr<HwsiInput> owner(input);
+    if (input->active == HWSI_MOUSE_MODE_GCMOUSE) {
+        InputBoundary([&] { return RegisterMouse(input, false); });
     }
-    delete input;
+    InputBoundary([&] { return SetCapture(input, false); });
 }
 
 HwsiResult hwsi_input_set_capture(HwsiInput *input, bool captured) {
     if (!input) {
         return HWSI_ERROR_INVALID_ARGUMENT;
     }
-    if (captured == input->captured) {
-        return HWSI_OK;
-    }
-    if (captured) {
-        BeginCapture(input);
-    } else {
-        EndCapture(input);
-    }
-    return HWSI_OK;
+    return InputBoundary([&] { return SetCapture(input, captured); });
 }
 
 HwsiResult hwsi_input_read_cgevent_delta(HwsiInput *input, void *ns_event, HwsiRawMouseSample *out_sample) {
@@ -662,11 +666,13 @@ HwsiResult hwsi_input_read_cgevent_delta(HwsiInput *input, void *ns_event, HwsiR
         return HWSI_ERROR_INVALID_ARGUMENT;
     }
     std::memset(out_sample, 0, sizeof(*out_sample));
-    NSEvent *event = ResolveEvent(ns_event);
-    if (!event) {
-        return HWSI_ERROR_INVALID_ARGUMENT;
-    }
-    return FillSample(event, out_sample);
+    return InputBoundary([&] {
+        NSEvent *event = ResolveEvent(ns_event);
+        if (!event) {
+            return HWSI_ERROR_INVALID_ARGUMENT;
+        }
+        return FillSample(event, out_sample);
+    });
 }
 
 HwsiResult hwsi_input_poll_gcmouse(HwsiInput *input, HwsiRawMouseSample *out_sample) {
@@ -677,21 +683,23 @@ HwsiResult hwsi_input_poll_gcmouse(HwsiInput *input, HwsiRawMouseSample *out_sam
     if (input->active != HWSI_MOUSE_MODE_GCMOUSE) {
         return HWSI_ERROR_INVALID_STATE;
     }
-    std::lock_guard<std::mutex> lock(input->mu);
-    out_sample->delta_x = input->acc_x;
-    out_sample->delta_y = input->acc_y;
-    out_sample->scroll_x = input->acc_sx;
-    out_sample->scroll_y = input->acc_sy;
-    out_sample->button_mask = input->buttons;
-    out_sample->button_changes = input->changes;
-    out_sample->event_time_ns = input->last_event_ns;
-    out_sample->valid = SamplePending(input);
-    input->acc_x = 0;
-    input->acc_y = 0;
-    input->acc_sx = 0;
-    input->acc_sy = 0;
-    input->changes = 0;
-    return HWSI_OK;
+    return InputBoundary([&] {
+        std::lock_guard<std::mutex> lock(input->mu);
+        out_sample->delta_x = input->acc_x;
+        out_sample->delta_y = input->acc_y;
+        out_sample->scroll_x = input->acc_sx;
+        out_sample->scroll_y = input->acc_sy;
+        out_sample->button_mask = input->buttons;
+        out_sample->button_changes = input->changes;
+        out_sample->event_time_ns = input->last_event_ns;
+        out_sample->valid = SamplePending(input);
+        input->acc_x = 0;
+        input->acc_y = 0;
+        input->acc_sx = 0;
+        input->acc_sy = 0;
+        input->changes = 0;
+        return HWSI_OK;
+    });
 }
 
 HwsiMouseMode hwsi_input_active_mode(const HwsiInput *input) {
@@ -724,34 +732,29 @@ HwsiResult hwsi_qos_set_current_thread(HwsiThreadRole role) {
 }
 
 HwsiActivityToken *hwsi_qos_begin_latency_critical(const char *reason) {
-    const char *text = reason ? reason : "HedgehogWSI latency critical";
-    NSString *why = [NSString stringWithUTF8String:text];
-    if (!why) {
-        why = @"HedgehogWSI latency critical";
-    }
-    NSActivityOptions options = NSActivityUserInitiated | NSActivityLatencyCritical;
-    id<NSObject> activity = [[NSProcessInfo processInfo] beginActivityWithOptions:options reason:why];
-    if (!activity) {
-        return nullptr;
-    }
-    HwsiActivityToken *token = new (std::nothrow) HwsiActivityToken();
-    if (!token) {
-        [[NSProcessInfo processInfo] endActivity:activity];
-        return nullptr;
-    }
-    token->activity = activity;
-    return token;
+    std::unique_ptr<HwsiActivityToken> token;
+    const auto result = InputBoundary([&] {
+        token = std::make_unique<HwsiActivityToken>();
+        const char *text = reason ? reason : "HedgehogWSI latency critical";
+        NSString *why = [NSString stringWithUTF8String:text];
+        if (!why) {
+            why = @"HedgehogWSI latency critical";
+        }
+        NSActivityOptions options = NSActivityUserInitiated | NSActivityLatencyCritical;
+        token->activity = [[NSProcessInfo processInfo] beginActivityWithOptions:options reason:why];
+        return token->activity ? HWSI_OK : HWSI_ERROR_INVALID_STATE;
+    });
+    return result == HWSI_OK ? token.release() : nullptr;
 }
 
 void hwsi_qos_end_latency_critical(HwsiActivityToken *token) {
-    if (!token) {
-        return;
+    std::unique_ptr<HwsiActivityToken> owner(token);
+    if (token && token->activity) {
+        InputBoundary([&] {
+            [[NSProcessInfo processInfo] endActivity:token->activity];
+            return HWSI_OK;
+        });
     }
-    if (token->activity) {
-        [[NSProcessInfo processInfo] endActivity:token->activity];
-        token->activity = nil;
-    }
-    delete token;
 }
 
 } // extern "C"

@@ -46,8 +46,15 @@ HwsiMouseMode hwsi_input_active_mode(const HwsiInput *input) {
     return HWSI_MOUSE_MODE_OFF;
 }
 HwsiResult hwsi_qos_set_current_thread(HwsiThreadRole role) {
-    (void)role;
-    return HWSI_OK;
+    switch (role) {
+    case HWSI_THREAD_ROLE_DEFAULT:
+    case HWSI_THREAD_ROLE_RENDER_WORKER:
+    case HWSI_THREAD_ROLE_PRESENTER_WORKER:
+    case HWSI_THREAD_ROLE_INPUT_WORKER:
+        return HWSI_ERROR_UNSUPPORTED;
+    default:
+        return HWSI_ERROR_INVALID_ARGUMENT;
+    }
 }
 HwsiActivityToken *hwsi_qos_begin_latency_critical(const char *reason) {
     (void)reason;

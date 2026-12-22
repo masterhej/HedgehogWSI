@@ -79,6 +79,7 @@ struct FrameTimings {
 
 struct Acc {
     std::vector<double> frame_ms;
+    uint64_t present_calls = 0;
     double acquire_ms = 0.0;
     double submit_ms = 0.0;
     double present_ms = 0.0;
@@ -97,6 +98,30 @@ struct Summary {
     double present_mean_ms = 0.0;
     double jit_sleep_mean_ms = 0.0;
     uint64_t frames = 0;
+    uint64_t present_calls = 0;
+    bool display_timing_supported = false;
+    double refresh_hz = 0.0;
+    uint64_t displayed_frames = 0;
+    uint64_t unshown_or_dropped_frames = 0;
+    double displayed_fps = 0.0;
+    double displayed_interval_mean_ms = 0.0;
+    double displayed_interval_p50_ms = 0.0;
+    double displayed_interval_p95_ms = 0.0;
+    double displayed_interval_p99_ms = 0.0;
+    double displayed_interval_max_ms = 0.0;
+};
+
+struct DisplayTiming {
+    bool supported = false;
+    double refresh_hz = 0.0;
+    uint64_t displayed_frames = 0;
+    std::vector<double> intervals_ms;
+    uint64_t base_id = 0;
+    std::vector<uint64_t> actual_ns;
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    PFN_vkGetRefreshCycleDurationGOOGLE get_refresh = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE get_past = nullptr;
+#endif
 };
 
 struct NameList {
@@ -134,6 +159,8 @@ struct Gpu {
     uint32_t family = 0;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    uint64_t present_calls = 0;
+    DisplayTiming display;
     VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D extent{};
     std::vector<VkImage> images;
@@ -637,6 +664,12 @@ bool fill_device_extensions(VkPhysicalDevice dev, bool wsi, NameList *exts) {
         if (!name_push_unique(exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
             return false;
         }
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+        if (device_ext_supported(dev, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) &&
+            !name_push_unique(exts, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+            return false;
+        }
+#endif
     }
     if (device_ext_supported(dev, "VK_KHR_portability_subset")) {
         if (!name_push_unique(exts, "VK_KHR_portability_subset")) {
@@ -672,6 +705,16 @@ bool create_device(Gpu *gpu, bool wsi) {
     if (!vk_check(vkCreateDevice(gpu->physical, &ci, nullptr, &gpu->device), "vkCreateDevice")) {
         return false;
     }
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    if (name_contains(&exts, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+        DisplayTiming &display = gpu->display;
+        display.get_refresh = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+            vkGetDeviceProcAddr(gpu->device, "vkGetRefreshCycleDurationGOOGLE"));
+        display.get_past = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+            vkGetDeviceProcAddr(gpu->device, "vkGetPastPresentationTimingGOOGLE"));
+        display.supported = display.get_refresh != nullptr && display.get_past != nullptr;
+    }
+#endif
     vkGetDeviceQueue(gpu->device, gpu->family, 0, &gpu->queue);
     return gpu->queue != VK_NULL_HANDLE;
 }
@@ -966,7 +1009,12 @@ bool init_qos(Gpu *gpu, const Options &opt) {
     if (opt.qos == 0) {
         return true;
     }
-    if (hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_RENDER_WORKER) != HWSI_OK) {
+    const HwsiResult result = hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_RENDER_WORKER);
+    if (result == HWSI_ERROR_UNSUPPORTED) {
+        std::fprintf(stderr, "hedgehogwsi-bench: thread QoS unavailable, continuing without it\n");
+        return true;
+    }
+    if (result != HWSI_OK && result != HWSI_SUBOPTIMAL) {
         return false;
     }
     gpu->qos_token = hwsi_qos_begin_latency_critical("hedgehogwsi-bench");
@@ -1210,6 +1258,16 @@ bool create_swapchain_images(Gpu *gpu, const Options &opt, bool vsync) {
     if (!fetch_swap_images(gpu)) {
         return false;
     }
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    if (gpu->display.supported) {
+        VkRefreshCycleDurationGOOGLE cycle{};
+        gpu->display.refresh_hz = 0.0;
+        const VkResult result = gpu->display.get_refresh(gpu->device, gpu->swapchain, &cycle);
+        if (result == VK_SUCCESS && cycle.refreshDuration > 0) {
+            gpu->display.refresh_hz = 1.0e9 / static_cast<double>(cycle.refreshDuration);
+        }
+    }
+#endif
     gpu->format = req.format.format;
     gpu->extent = req.extent;
     return true;
@@ -1633,6 +1691,77 @@ FrameStatus finish_stopped(FrameTimings *local, uint64_t t0, FrameTimings *out) 
     return FrameStatus::Stop;
 }
 
+void poll_display_timing(Gpu *gpu) {
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    DisplayTiming &display = gpu->display;
+    constexpr uint32_t batch_size = 64;
+    VkPastPresentationTimingGOOGLE history[batch_size]{};
+    VkResult result;
+    uint32_t count;
+    uint64_t records_read = 0;
+    do {
+        count = batch_size;
+        result = display.get_past(gpu->device, gpu->swapchain, &count, history);
+        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+            // A resize can invalidate this swapchain's history without disabling device timing.
+            return;
+        }
+        if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+            vk_check(result, "vkGetPastPresentationTimingGOOGLE");
+            display.supported = false;
+            return;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &sample = history[i];
+            if (sample.actualPresentTime == 0 || sample.presentID <= display.base_id) {
+                continue;
+            }
+            // Only successful measured presents get slots. Late warmup and retry IDs have none.
+            const auto index = static_cast<size_t>(sample.presentID - display.base_id - 1);
+            if (index < display.actual_ns.size()) {
+                display.actual_ns[index] = sample.actualPresentTime;
+            }
+        }
+        records_read += count;
+    } while (result == VK_INCOMPLETE && count > 0 && records_read < gpu->present_calls);
+#else
+    (void)gpu;
+#endif
+}
+
+void finish_display_segment(Gpu *gpu) {
+    DisplayTiming &display = gpu->display;
+    if (!display.supported) {
+        return;
+    }
+    poll_display_timing(gpu);
+    // Derive intervals in display order, never across a swapchain rebuild.
+    std::erase(display.actual_ns, uint64_t{0});
+    std::sort(display.actual_ns.begin(), display.actual_ns.end());
+    display.displayed_frames += display.actual_ns.size();
+    for (size_t i = 1; i < display.actual_ns.size(); ++i) {
+        const uint64_t delta_ns = display.actual_ns[i] - display.actual_ns[i - 1];
+        if (delta_ns > 0) {
+            display.intervals_ms.push_back(static_cast<double>(delta_ns) / 1.0e6);
+        }
+    }
+    display.actual_ns.clear();
+    display.base_id = gpu->present_calls;
+}
+
+void drain_display_timing(Gpu *gpu) {
+    if (!gpu->display.supported) {
+        return;
+    }
+    if (!vk_check(vkDeviceWaitIdle(gpu->device), "vkDeviceWaitIdle")) {
+        gpu->display.supported = false;
+        return;
+    }
+    // Presentation feedback may arrive after the queue goes idle.
+    SDL_Delay(80);
+    finish_display_segment(gpu);
+}
+
 bool rebuild_swapchain(Gpu *gpu, const Options &opt) {
     if (gpu->device == VK_NULL_HANDLE) {
         return false;
@@ -1640,6 +1769,7 @@ bool rebuild_swapchain(Gpu *gpu, const Options &opt) {
     if (!vk_check(vkDeviceWaitIdle(gpu->device), "vkDeviceWaitIdle")) {
         return false;
     }
+    finish_display_segment(gpu);
     const VkFormat old_format = gpu->format;
     destroy_swapchain_views(gpu);
     if (!create_swapchain_images(gpu, opt, gpu->vsync)) {
@@ -1731,6 +1861,22 @@ FrameStatus present_timed(Gpu *gpu, const Options &opt, uint32_t image, FrameTim
     pi.swapchainCount = 1;
     pi.pSwapchains = &gpu->swapchain;
     pi.pImageIndices = &image;
+    ++gpu->present_calls;
+#ifdef VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME
+    VkPresentTimeGOOGLE time{};
+    VkPresentTimesInfoGOOGLE times{};
+    if (gpu->present_calls > UINT32_MAX) {
+        gpu->display.supported = false;
+    }
+    if (gpu->display.supported) {
+        time.presentID = static_cast<uint32_t>(gpu->present_calls);
+        time.desiredPresentTime = 0; // Collect feedback without scheduling the present.
+        times.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+        times.swapchainCount = pi.swapchainCount;
+        times.pTimes = &time;
+        pi.pNext = &times;
+    }
+#endif
     const uint64_t t0 = hwsi_now_ns();
     const VkResult result = vkQueuePresentKHR(gpu->queue, &pi);
     local->present_ns = hwsi_now_ns() - t0;
@@ -1858,6 +2004,9 @@ FrameStatus warmup_frames(Gpu *gpu, const Options &opt, BenchMode mode, uint64_t
 }
 
 bool measure_frames(Gpu *gpu, const Options &opt, BenchMode mode, uint64_t origin, Acc *acc) {
+    // Drain warmup history before starting the measurement clock.
+    finish_display_segment(gpu);
+    const uint64_t warmup_calls = gpu->present_calls;
     const uint64_t budget = seconds_to_ns(opt.seconds);
     const uint64_t start = hwsi_now_ns();
     for (;;) {
@@ -1871,11 +2020,18 @@ bool measure_frames(Gpu *gpu, const Options &opt, BenchMode mode, uint64_t origi
         }
         if (status == FrameStatus::Ok) {
             acc_add(acc, timings);
+            if (gpu->display.supported) {
+                gpu->display.actual_ns.push_back(0);
+                if (gpu->display.actual_ns.size() % 16 == 0) {
+                    poll_display_timing(gpu);
+                }
+            }
         }
         if (hwsi_now_ns() - start >= budget) {
             break;
         }
     }
+    acc->present_calls = gpu->present_calls - warmup_calls;
     if (!acc->frame_ms.empty()) {
         return true;
     }
@@ -1934,9 +2090,33 @@ double low1_fps_from_sorted(const std::vector<double> &sorted) {
     return 1000.0 / mean;
 }
 
-Summary summarize(const Acc &acc) {
+void summarize_display(const DisplayTiming &display, Summary *summary) {
+    if (!display.supported) {
+        return;
+    }
+    summary->display_timing_supported = true;
+    summary->refresh_hz = display.refresh_hz;
+    summary->displayed_frames = display.displayed_frames;
+    if (summary->frames > display.displayed_frames) {
+        summary->unshown_or_dropped_frames = summary->frames - display.displayed_frames;
+    }
+    if (display.intervals_ms.empty()) {
+        return;
+    }
+    std::vector<double> sorted = display.intervals_ms;
+    std::sort(sorted.begin(), sorted.end());
+    summary->displayed_fps = average_fps(sorted);
+    summary->displayed_interval_mean_ms = 1000.0 / summary->displayed_fps;
+    summary->displayed_interval_p50_ms = percentile_sorted(sorted, 50.0);
+    summary->displayed_interval_p95_ms = percentile_sorted(sorted, 95.0);
+    summary->displayed_interval_p99_ms = percentile_sorted(sorted, 99.0);
+    summary->displayed_interval_max_ms = sorted.back();
+}
+
+Summary summarize(const Acc &acc, const DisplayTiming &display) {
     Summary summary{};
     summary.frames = acc.frame_ms.size();
+    summary.present_calls = acc.present_calls;
     if (summary.frames == 0) {
         return summary;
     }
@@ -1953,6 +2133,7 @@ Summary summarize(const Acc &acc) {
     summary.submit_mean_ms = acc.submit_ms / count;
     summary.present_mean_ms = acc.present_ms / count;
     summary.jit_sleep_mean_ms = acc.jit_ms / count;
+    summarize_display(display, &summary);
     return summary;
 }
 
@@ -1960,10 +2141,18 @@ void print_summary(const Options &opt, const Gpu *gpu, const Summary &summary) {
     std::printf(
         "mode=%s frames=%llu fps=%.3f low1_fps=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f "
         "max_ms=%.3f acquire_mean_ms=%.3f submit_mean_ms=%.3f present_mean_ms=%.3f "
-        "jit_sleep_mean_ms=%.3f device=%s driver=%s\n",
+        "jit_sleep_mean_ms=%.3f present_calls=%llu submit_fps=%.3f display_timing_supported=%s "
+        "refresh_hz=%.3f displayed_frames=%llu unshown_or_dropped_frames=%llu displayed_fps=%.3f "
+        "displayed_interval_mean_ms=%.3f displayed_interval_p50_ms=%.3f displayed_interval_p95_ms=%.3f "
+        "displayed_interval_p99_ms=%.3f displayed_interval_max_ms=%.3f device=%s driver=%s\n",
         opt.mode, static_cast<unsigned long long>(summary.frames), summary.fps, summary.low1_fps, summary.p50_ms,
         summary.p95_ms, summary.p99_ms, summary.max_ms, summary.acquire_mean_ms, summary.submit_mean_ms,
-        summary.present_mean_ms, summary.jit_sleep_mean_ms, gpu->device_name, gpu->driver_name);
+        summary.present_mean_ms, summary.jit_sleep_mean_ms, static_cast<unsigned long long>(summary.present_calls),
+        summary.fps, summary.display_timing_supported ? "true" : "false", summary.refresh_hz,
+        static_cast<unsigned long long>(summary.displayed_frames),
+        static_cast<unsigned long long>(summary.unshown_or_dropped_frames), summary.displayed_fps,
+        summary.displayed_interval_mean_ms, summary.displayed_interval_p50_ms, summary.displayed_interval_p95_ms,
+        summary.displayed_interval_p99_ms, summary.displayed_interval_max_ms, gpu->device_name, gpu->driver_name);
 }
 
 void fprint_json_string(FILE *file, const char *text) {
@@ -2031,6 +2220,18 @@ bool write_json(const char *path, const Options &opt, const Gpu *gpu, const Summ
     write_num(file, "present_mean_ms", summary.present_mean_ms);
     write_num(file, "jit_sleep_mean_ms", summary.jit_sleep_mean_ms);
     write_u64(file, "frames", summary.frames);
+    write_u64(file, "present_calls", summary.present_calls);
+    write_num(file, "submit_fps", summary.fps);
+    std::fprintf(file, "  \"display_timing_supported\": %s,\n", summary.display_timing_supported ? "true" : "false");
+    write_num(file, "refresh_hz", summary.refresh_hz);
+    write_u64(file, "displayed_frames", summary.displayed_frames);
+    write_u64(file, "unshown_or_dropped_frames", summary.unshown_or_dropped_frames);
+    write_num(file, "displayed_fps", summary.displayed_fps);
+    write_num(file, "displayed_interval_mean_ms", summary.displayed_interval_mean_ms);
+    write_num(file, "displayed_interval_p50_ms", summary.displayed_interval_p50_ms);
+    write_num(file, "displayed_interval_p95_ms", summary.displayed_interval_p95_ms);
+    write_num(file, "displayed_interval_p99_ms", summary.displayed_interval_p99_ms);
+    write_num(file, "displayed_interval_max_ms", summary.displayed_interval_max_ms);
     write_str(file, "device_name", gpu->device_name, true);
     write_str(file, "driver_name", gpu->driver_name, true);
     write_str(file, "mode", opt.mode, false);
@@ -2044,7 +2245,7 @@ bool write_json(const char *path, const Options &opt, const Gpu *gpu, const Summ
 }
 
 bool emit_results(const Options &opt, const Gpu *gpu, const Acc &acc) {
-    const Summary summary = summarize(acc);
+    const Summary summary = summarize(acc, gpu->display);
     print_summary(opt, gpu, summary);
     if (opt.json_path == nullptr) {
         return true;
@@ -2074,6 +2275,7 @@ bool run_bench(Gpu *gpu, const Options &opt, BenchMode mode) {
     if (!measure_frames(gpu, opt, mode, origin, &acc)) {
         return false;
     }
+    drain_display_timing(gpu);
     return emit_results(opt, gpu, acc);
 }
 

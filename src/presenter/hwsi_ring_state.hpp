@@ -2,136 +2,182 @@
 
 #include "hedgehogwsi/hwsi_presenter.h"
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
+#include <memory>
 #include <mutex>
+#include <new>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace hedgehogwsi {
 
-// Platform-neutral ownership state machine for an N-slot (N >= 4) asynchronous
-// latest-completed-frame presenter. Guarantees:
-//   1. Steady-state producer never waits on display nextDrawable().
-//   2. A slot is never handed back to acquire while still being presented/blitted.
-//   3. Superseded completed frames retire cleanly with explicit present receipts
-//      (so Vulkan VK_KHR_present_wait / maintenance1 fences never deadlock).
-//   4. Resize bumps generation so stale in-flight or ready slots are dropped cleanly.
-//   5. Drain and shutdown always complete within finite timeout without hanging.
+// All presenter ABI functions use the same exception translation. Count and
+// void functions keep their neutral return value if the operation fails.
+template <typename F> static HwsiResult hwsiGuarded(F &&operation) noexcept {
+    try {
+#ifdef __OBJC__
+        @try {
+            return std::forward<F>(operation)();
+        } @catch (id exception) {
+            (void)exception;
+            return HWSI_ERROR_INTERNAL;
+        }
+#else
+        return std::forward<F>(operation)();
+#endif
+    } catch (const std::bad_alloc &) {
+        return HWSI_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return HWSI_ERROR_INTERNAL;
+    }
+}
+
+HwsiResult defaultPresenterConfig(HwsiPresenterConfig *out);
+HwsiResult validatePresenterCreate(const HwsiPresenterConfig *cfg, HwsiPresenter **out);
+HwsiResult copyPresenterStats(const HwsiPresenterStats *snapshot, HwsiPresenterStats *out);
+
+struct SubmissionKey {
+    std::uint32_t slot = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t serial = 0;
+
+    bool operator==(const SubmissionKey &) const = default;
+};
+
+// The current generation owns one reference. Each active slot holds one
+// more until GPU release. Resize drops only the current-generation reference.
+struct TextureGeneration {
+    virtual ~TextureGeneration() = default;
+    virtual void *texture(std::uint32_t index) const noexcept = 0;
+};
+
+struct SlotWait;
+
+// Platform-neutral state of the asynchronous latest-completed-frame presenter.
+// Neither drawable acquisition nor display feedback holds the producer lock.
 class RingState {
 public:
-    enum class SlotState : std::uint8_t {
-        Free = 0,
-        Acquired = 1,
-        Submitted = 2,
-        ReadyLatest = 3,
-        Presenting = 4
-    };
-
-    struct SlotInfo {
-        SlotState state = SlotState::Free;
-        std::uint64_t generation = 1;
-        std::uint64_t present_id = 0;
-        std::uint32_t width = 0;
-        std::uint32_t height = 0;
-    };
+    static constexpr std::size_t kReceiptCapacity = 256;
 
     struct ClaimedFrame {
-        std::uint32_t slot_index = 0;
-        std::uint64_t generation = 0;
+        SubmissionKey key;
         std::uint64_t present_id = 0;
-        std::uint32_t width = 0;
-        std::uint32_t height = 0;
+        std::shared_ptr<TextureGeneration> textures;
+        std::shared_ptr<SlotWait> wait;
     };
 
-    RingState(std::uint32_t slot_count, std::uint32_t width, std::uint32_t height);
+    RingState(std::uint32_t slot_count, std::uint32_t width, std::uint32_t height,
+              std::shared_ptr<TextureGeneration> textures = nullptr, bool telemetry = true,
+              std::uint32_t bytes_per_pixel = 4);
 
-    HwsiResult acquireSlot(std::uint64_t timeout_ns,
-                          std::uint32_t &out_slot_index,
-                          std::uint64_t &out_generation,
-                          std::uint32_t &out_width,
-                          std::uint32_t &out_height);
+    HwsiResult acquireSlot(std::uint64_t timeout_ns, HwsiPresenterSlot &out);
+    HwsiResult markSubmitted(std::uint32_t owner, std::uint64_t generation, std::uint64_t present_id,
+                             SubmissionKey &key, std::shared_ptr<SlotWait> wait = nullptr);
+    HwsiResult notifySlotReady(std::uint32_t owner, std::uint64_t generation, std::uint64_t present_id);
+    HwsiResult markRenderCompleted(SubmissionKey key);
+    void cancelSubmission(SubmissionKey key);
 
-    // Marks an acquired slot as submitted to GPU (still rendering).
-    HwsiResult markSubmitted(std::uint32_t slot_index,
-                            std::uint64_t generation,
-                            std::uint64_t present_id);
+    HwsiResult waitForReadyFrame(std::uint64_t timeout_ns, std::uint64_t *generation = nullptr);
+    // Claim after nextDrawable returns, so a newer completion can supersede
+    // the original frame within the same drawable generation.
+    bool claimFreshestReady(ClaimedFrame &out_frame, std::uint64_t drawable_generation = 0);
+    bool prepareForCommit(SubmissionKey key);
 
-    // Publishes a completed slot as the latest ready frame. If another ready slot
-    // was waiting unpresented, it is superseded and immediately retired with a receipt.
-    HwsiResult markRenderCompleted(std::uint32_t slot_index,
-                                  std::uint64_t generation,
-                                  std::uint64_t present_id);
-
-    // Blocks presenter thread until at least one fresh ready frame exists, shutdown
-    // begins, or timeout_ns elapses. Returns HWSI_OK when work is available.
-    HwsiResult waitForReadyFrame(std::uint64_t timeout_ns);
-
-    // Called AFTER nextDrawable() returns so the presenter always grabs the freshest
-    // completed frame matching the current generation (dropping stale-generation frames).
-    bool claimFreshestReady(ClaimedFrame &out_frame);
-
-    // GPU completion ends texture ownership independently of display feedback.
-    bool releasePresentingSlot(std::uint32_t slot_index, std::uint64_t generation,
-                               std::uint64_t present_id);
-    // Caller emits at most once per frame, even if the slot has been reused.
-    void recordPresentReceipt(std::uint64_t generation, std::uint64_t present_id,
-                              std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
+    // GPU completion and display feedback can arrive in either order.
+    bool releasePresentingSlot(SubmissionKey key, std::uint64_t present_gpu_ns = 0);
+    void recordPresentReceipt(SubmissionKey key, std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
                               std::uint64_t present_gpu_ns, bool was_dropped);
-
-    // Releases a presenting slot after the presentation blit finishes and records receipt.
-    void finishPresenting(std::uint32_t slot_index,
-                          std::uint64_t generation,
-                          std::uint64_t present_id,
-                          std::uint64_t presented_time_ns,
-                          std::uint64_t acquire_wait_ns,
-                          std::uint64_t present_gpu_ns,
-                          bool was_dropped);
-
-    // Records a nil drawable timeout event without leaking slot ownership.
+    void finishPresenting(SubmissionKey key, std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
+                          std::uint64_t present_gpu_ns, bool was_dropped);
     void recordNilDrawable(std::uint64_t acquire_wait_ns);
 
-    // Increments generation, updates target dimensions, and retires stale ready frames.
-    std::uint64_t resize(std::uint32_t width, std::uint32_t height);
-
-    // Waits up to timeout_ns for all active slots (Acquired/Submitted/ReadyLatest/Presenting)
-    // to clear, even after requestShutdown(). Returns HWSI_OK when drained or HWSI_TIMEOUT.
+    std::uint64_t resize(std::uint32_t width, std::uint32_t height,
+                         std::shared_ptr<TextureGeneration> textures = nullptr);
+    // Drain waits for texture ownership only. Close also settles all feedback.
     HwsiResult drain(std::uint64_t timeout_ns);
-
-    // Wakes all waiters so presenter/producer threads exit cleanly.
-    void requestShutdown();
+    void requestShutdown(std::chrono::steady_clock::time_point deadline = {});
     bool isShuttingDown() const;
+    bool callbacksValid() const;
 
     std::uint32_t takeReceipts(HwsiPresentReceipt *out_receipts, std::uint32_t max_count);
     HwsiPresenterStats stats() const;
     std::uint32_t slotCount() const noexcept;
 
 private:
-    bool releasePresentingSlotLocked(std::uint32_t slot_index, std::uint64_t generation,
-                                     std::uint64_t present_id);
-    void recordPresentReceiptLocked(std::uint64_t generation, std::uint64_t present_id,
-                                    std::uint64_t presented_time_ns, std::uint64_t acquire_wait_ns,
-                                    std::uint64_t present_gpu_ns, bool was_dropped);
-    void pushReceiptLocked(const HwsiPresentReceipt &receipt);
-    int findFreeSlotLocked() const;
+    enum class SlotState { Free, Acquired, Submitted, ReadyLatest, Presenting };
+
+    struct SlotInfo {
+        SlotState state = SlotState::Free;
+        std::uint32_t owner = 0;
+        SubmissionKey key;
+        std::uint64_t present_id = 0;
+        std::shared_ptr<TextureGeneration> textures;
+        std::shared_ptr<SlotWait> wait;
+    };
+
+    // Reservations outlive slot reuse if a drawable reports presentation late.
+    struct Reservation {
+        SubmissionKey key;
+        std::uint64_t present_id = 0;
+        bool presenting = false;
+        bool gpu_recorded = false;
+        std::uint64_t present_gpu_ns = 0;
+        std::optional<HwsiPresentReceipt> early_feedback{};
+    };
+
+    SlotInfo *findFreeSlotLocked();
+    SlotInfo *findOwnerLocked(std::uint32_t owner, std::uint64_t generation);
+    bool matchesLocked(SubmissionKey key, SlotState state) const;
     bool allWorkDrainedLocked() const;
+    // A transition retires at most one slot. Its last Metal references
+    // must be destroyed by the caller after dropping mu_.
+    void releaseSlotLocked(SlotInfo &slot, SlotInfo &retired);
+    HwsiResult markSubmittedLocked(SlotInfo &slot, std::uint64_t present_id);
+    HwsiResult completeLocked(SubmissionKey key, SlotInfo &retired);
+    void supersedeLocked(SlotInfo &slot, SlotInfo &retired);
+    void retireLatestLocked(SlotInfo &retired);
+    bool releasePresentingSlotLocked(SubmissionKey key, SlotInfo &retired, std::uint64_t present_gpu_ns);
+    void recordGpuLocked(Reservation &entry, std::uint64_t present_gpu_ns);
+    void recordDisplayLocked(const HwsiPresentReceipt &receipt);
+    void updateRingBytesLocked();
+    void recordPresentReceiptLocked(SubmissionKey key, std::uint64_t presented_time_ns,
+                                    std::uint64_t acquire_wait_ns, std::uint64_t present_gpu_ns,
+                                    bool was_dropped);
+    Reservation *reservationLocked(SubmissionKey key);
+    void reapOldestReleasedLocked();
+    void retireLocked(Reservation &reservation);
+    void pushReceiptLocked(Reservation &reservation, HwsiPresentReceipt receipt);
 
     mutable std::mutex mu_;
     std::condition_variable cv_producer_;
     std::condition_variable cv_presenter_;
     std::condition_variable cv_drain_;
 
+    const std::uint32_t slot_count_;
     std::vector<SlotInfo> slots_;
-    int latest_slot_ = -1;
+    SlotInfo *latest_ = nullptr;
     std::uint64_t generation_ = 1;
-    // Survives claims and unnumbered completions until the next resize.
+    std::uint64_t next_owner_ = 0;
+    std::uint64_t serial_ = 0;
     std::uint64_t highest_accepted_present_id_ = 0;
-    std::uint32_t width_ = 0;
-    std::uint32_t height_ = 0;
+    std::uint32_t width_;
+    std::uint32_t height_;
+    const std::uint32_t bytes_per_pixel_;
+    std::uint64_t last_displayed_anchor_ns_ = 0;
+    std::shared_ptr<TextureGeneration> textures_;
+    bool telemetry_;
     bool shutting_down_ = false;
+    bool callbacks_valid_ = true;
 
-    std::deque<HwsiPresentReceipt> receipts_;
+    std::array<Reservation, kReceiptCapacity> reservations_{};
+    std::array<HwsiPresentReceipt, kReceiptCapacity> receipts_{};
+    std::size_t reserved_ = 0;
+    std::size_t queued_ = 0;
+    std::size_t head_ = 0;
     HwsiPresenterStats stats_{};
 };
 

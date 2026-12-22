@@ -5,13 +5,52 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <GameController/GameController.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sched.h>
 
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include <stdexcept>
 #include <thread>
+
+// Exercise actual notification and handler installation without a physical mouse.
+@interface TestMouseButton : NSObject
+@property(nonatomic, copy) void (^pressedChangedHandler)(GCControllerButtonInput *, float, BOOL);
+@end
+@implementation TestMouseButton
+@end
+
+@interface TestMouseSource : NSObject
+@property(nonatomic, copy) void (^mouseMovedHandler)(GCMouseInput *, float, float);
+@property(nonatomic, strong) GCControllerDirectionPad *scroll;
+@property(nonatomic, strong) TestMouseButton *leftButton;
+@property(nonatomic, strong) GCControllerButtonInput *rightButton;
+@property(nonatomic, strong) GCControllerButtonInput *middleButton;
+@end
+@implementation TestMouseSource
+@end
+
+@interface TestMouseDevice : NSObject
+@property(nonatomic, strong) dispatch_queue_t handlerQueue;
+@property(nonatomic, strong) TestMouseSource *mouseInput;
+@end
+@implementation TestMouseDevice
+@end
+
+@interface ThrowingEvent : NSObject
+@property(nonatomic) BOOL failAllocation;
+@end
+@implementation ThrowingEvent
+- (CGEventRef)CGEvent {
+    if (self.failAllocation) {
+        throw std::bad_alloc();
+    }
+    throw std::runtime_error("event unavailable");
+}
+@end
 
 static int g_fails = 0;
 
@@ -132,6 +171,39 @@ static void TestCoalescingOptOut() {
     hwsi_input_destroy(input);
 }
 
+static void TestOverlappingCaptures(BOOL original) {
+    [NSEvent setMouseCoalescingEnabled:original];
+    auto *first = MakeInput(HWSI_MOUSE_MODE_CGEVENT, true);
+    auto *second = MakeInput(HWSI_MOUSE_MODE_AUTO, true);
+    auto *opt_out = MakeInput(HWSI_MOUSE_MODE_CGEVENT, false);
+    CHECK(hwsi_input_set_capture(first, true) == HWSI_OK);
+    CHECK(hwsi_input_set_capture(second, true) == HWSI_OK);
+    CHECK(hwsi_input_set_capture(opt_out, true) == HWSI_OK);
+    CHECK(hwsi_input_set_capture(first, false) == HWSI_OK);
+    CHECK(hwsi_input_set_capture(first, false) == HWSI_OK);
+    CHECK([NSEvent isMouseCoalescingEnabled] == NO);
+    CHECK(hwsi_input_set_capture(first, true) == HWSI_OK);
+    hwsi_input_destroy(second);
+    CHECK([NSEvent isMouseCoalescingEnabled] == NO);
+    hwsi_input_destroy(first);
+    CHECK([NSEvent isMouseCoalescingEnabled] == original);
+    hwsi_input_destroy(opt_out);
+    CHECK([NSEvent isMouseCoalescingEnabled] == original);
+}
+
+static void TestInputExceptions() {
+    auto *input = MakeInput(HWSI_MOUSE_MODE_CGEVENT, false);
+    ThrowingEvent *event = [ThrowingEvent new];
+    HwsiRawMouseSample sample{};
+    event.failAllocation = YES;
+    CHECK(hwsi_input_read_cgevent_delta(input, (__bridge void *)event, &sample) == HWSI_ERROR_OUT_OF_MEMORY);
+    CHECK(!sample.valid);
+    event.failAllocation = NO;
+    CHECK(hwsi_input_read_cgevent_delta(input, (__bridge void *)event, &sample) == HWSI_ERROR_INVALID_STATE);
+    CHECK(!sample.valid);
+    hwsi_input_destroy(input);
+}
+
 static NSEvent *MakeDeltaEvent(int64_t dx, int64_t dy) {
     CGEventRef raw = CGEventCreateMouseEvent(nullptr, kCGEventMouseMoved, CGPointMake(0, 0), kCGMouseButtonLeft);
     if (!raw) {
@@ -182,8 +254,94 @@ static void TestGcMousePoll() {
     CHECK(sample.scroll_y == 0);
     CHECK(sample.button_changes == 0u);
     CHECK(sample.button_mask == 0u);
+    CHECK(sample.event_time_ns == 0);
     CHECK(sample.valid == false);
     hwsi_input_destroy(input);
+}
+
+static void CheckMotion(HwsiInput *input, double expected) {
+    HwsiRawMouseSample sample{};
+    CHECK(hwsi_input_poll_gcmouse(input, &sample) == HWSI_OK);
+    CHECK(sample.delta_x == expected);
+    CHECK(sample.delta_y == -expected);
+}
+
+static void CheckButtons(HwsiInput *input, uint32_t mask, uint32_t changes) {
+    HwsiRawMouseSample sample{};
+    CHECK(hwsi_input_poll_gcmouse(input, &sample) == HWSI_OK);
+    CHECK(sample.button_mask == mask);
+    CHECK(sample.button_changes == changes);
+}
+
+static TestMouseDevice *MakeTestMouse() {
+    TestMouseDevice *device = [TestMouseDevice new];
+    device.mouseInput = [TestMouseSource new];
+    device.mouseInput.leftButton = [TestMouseButton new];
+    device.handlerQueue = dispatch_get_main_queue();
+    return device;
+}
+
+static void TestSharedMouse() {
+    TestMouseDevice *device = MakeTestMouse();
+    TestMouseDevice *other = MakeTestMouse();
+    auto *first = MakeInput(HWSI_MOUSE_MODE_GCMOUSE, false);
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center postNotificationName:GCMouseDidConnectNotification object:device];
+    [center postNotificationName:GCMouseDidConnectNotification object:other];
+    // Joining the dispatcher synchronously also drains the queued connect.
+    auto *second = MakeInput(HWSI_MOUSE_MODE_GCMOUSE, false);
+    auto move = device.mouseInput.mouseMovedHandler;
+    auto press = device.mouseInput.leftButton.pressedChangedHandler;
+    auto otherPress = other.mouseInput.leftButton.pressedChangedHandler;
+    dispatch_queue_t queue = device.handlerQueue;
+    CHECK(move && press && otherPress);
+    CHECK(queue && queue != dispatch_get_main_queue());
+    if (!move || !press || !otherPress || !queue || queue == dispatch_get_main_queue()) {
+        hwsi_input_destroy(first);
+        hwsi_input_destroy(second);
+        return;
+    }
+    dispatch_sync(queue, ^{
+        CHECK(hwsi_input_set_capture(first, true) == HWSI_OK);
+        CHECK(hwsi_input_set_capture(second, true) == HWSI_OK);
+        move(nil, 3, -3);
+        CheckMotion(first, 3);
+        CheckMotion(second, 3);
+        CHECK(hwsi_input_set_capture(first, false) == HWSI_OK);
+        move(nil, 2, -2);
+        CheckMotion(first, 0);
+        CheckMotion(second, 2);
+        // Removal on the handler queue itself must not synchronously reenter it.
+        hwsi_input_destroy(first);
+        CHECK(device.mouseInput.mouseMovedHandler != nil);
+        move(nil, 4, -4);
+        CheckMotion(second, 4);
+        press(nil, 1, YES);
+        otherPress(nil, 1, YES);
+        CheckButtons(second, 1, 1);
+    });
+    [center postNotificationName:GCMouseDidDisconnectNotification object:device];
+    dispatch_sync(queue, ^{
+        CHECK(device.mouseInput.mouseMovedHandler == nil);
+        CheckButtons(second, 1, 0);
+    });
+    [center postNotificationName:GCMouseDidDisconnectNotification object:other];
+    dispatch_sync(queue, ^{
+        CheckButtons(second, 0, 1);
+        CHECK(hwsi_input_set_capture(second, false) == HWSI_OK);
+        CHECK(hwsi_input_set_capture(second, true) == HWSI_OK);
+        move(nil, 8, -8);
+        CheckMotion(second, 0);
+    });
+    [center postNotificationName:GCMouseDidConnectNotification object:device];
+    dispatch_sync(queue, ^{
+        CHECK(device.mouseInput.mouseMovedHandler != nil);
+        press(nil, 1, YES);
+        CheckButtons(second, 0, 0);
+    });
+    hwsi_input_destroy(second);
+    CHECK(device.mouseInput.mouseMovedHandler == nil);
+    CHECK(device.handlerQueue == dispatch_get_main_queue());
 }
 
 static qos_class_t CurrentQos() {
@@ -302,9 +460,13 @@ int main() {
         TestCoalescingRestoreOnDestroy();
         TestCoalescingPreservesDisabled();
         TestCoalescingOptOut();
+        TestOverlappingCaptures(YES);
+        TestOverlappingCaptures(NO);
+        TestInputExceptions();
         TestCgEventDeltas();
         TestOtherMouseButtons();
         TestGcMousePoll();
+        TestSharedMouse();
         TestQos();
         TestQosEpermLatch();
         TestActivityToken();

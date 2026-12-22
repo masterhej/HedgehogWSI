@@ -14,7 +14,7 @@ MESA_REPO="${HWSI_MESA_REPO:-https://gitlab.freedesktop.org/mesa/mesa.git}"
 MESA_COMMIT="${HWSI_MESA_COMMIT:-cad5ef5553b83009f6e5c805011b653bd72a46db}"
 PATCH_DIR="$SCRIPT_DIR/patches"
 
-MESA_DIR="$REPO_ROOT/.cache/mesa-zink-wgl-src"
+MESA_SOURCE=""
 BUILD_ROOT="$REPO_ROOT/build/zink-wgl"
 OUT_DIR="$REPO_ROOT/out/zink-build"
 VENV_DIR="$REPO_ROOT/.cache/zink-meson-venv"
@@ -29,7 +29,7 @@ Usage: build_zink_wgl_macos.sh [options]
 
 Options:
   --arch x64|x32|both        Target PE architectures (default: both)
-  --mesa-dir <dir>           Use an existing Mesa checkout (default: .cache/mesa-zink-wgl-src)
+  --mesa-dir <dir>           Read the pinned commit from a local Mesa checkout
   --venv-dir <dir>           Python venv for meson/mako/pyyaml/packaging (default: .cache/zink-meson-venv)
   --llvm-mingw-dir <dir>     Path to llvm-mingw root (containing bin/x86_64-w64-mingw32-clang)
   --out-dir <dir>            Output directory (default: out/zink-build)
@@ -47,7 +47,7 @@ die() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --arch) ARCH="$2"; shift 2 ;;
-        --mesa-dir) MESA_DIR="$2"; shift 2 ;;
+        --mesa-dir) MESA_SOURCE="$2"; shift 2 ;;
         --venv-dir) VENV_DIR="$2"; shift 2 ;;
         --llvm-mingw-dir) LLVM_MINGW_DIR="$2"; shift 2 ;;
         --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -108,16 +108,24 @@ ensure_meson_venv() {
 }
 
 ensure_mesa_source() {
-    mkdir -p "$MESA_DIR"
-    if [[ ! -d "$MESA_DIR/.git" ]]; then
-        git -C "$MESA_DIR" init -q
-        git -C "$MESA_DIR" remote add origin "$MESA_REPO"
+    # A supplied checkout is only a fetch source. Never patch, reset or clean it.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+    local source="$MESA_REPO"
+    if [[ -n "$MESA_SOURCE" ]]; then
+        source="$(cd -- "$MESA_SOURCE" && pwd -P)" || die "Invalid Mesa checkout"
+        git -C "$source" cat-file -e "${MESA_COMMIT}^{commit}" || die "Missing pinned Mesa commit"
     fi
-    if ! git -C "$MESA_DIR" cat-file -e "${MESA_COMMIT}^{commit}" 2>/dev/null; then
-        git -C "$MESA_DIR" fetch --depth 1 origin "$MESA_COMMIT"
+    mkdir -p "$REPO_ROOT/.cache"
+    MESA_DIR="$(mktemp -d "$REPO_ROOT/.cache/mesa-zink-wgl-src.XXXXXXXX")"
+    trap 'rm -rf -- "$MESA_DIR"' EXIT
+    git -C "$MESA_DIR" init -q
+    if [[ -n "$MESA_SOURCE" ]]; then
+        git -C "$MESA_DIR" fetch --depth 1 \
+            --upload-pack="git -c uploadpack.allowAnySHA1InWant=true upload-pack" -- "$source" "$MESA_COMMIT"
+    else
+        git -C "$MESA_DIR" fetch --depth 1 -- "$source" "$MESA_COMMIT"
     fi
-    git -C "$MESA_DIR" checkout --force --detach "$MESA_COMMIT"
-    git -C "$MESA_DIR" clean -fdx
+    git -C "$MESA_DIR" checkout --detach FETCH_HEAD
 
     local patch
     shopt -s nullglob
@@ -209,11 +217,12 @@ EOF
         -Dvideo-codecs=
     )
 
+    # Meson caches the absolute source directory. Reconfigure against this
+    # run's disposable tree even when a previous build directory exists.
     if [[ -d "$bdir/meson-private" ]]; then
-        "$meson_bin" configure "$bdir" "${setup_args[@]}"
-    else
-        "$meson_bin" setup "$bdir" "$MESA_DIR" "${setup_args[@]}"
+        setup_args+=(--wipe)
     fi
+    "$meson_bin" setup "$bdir" "$MESA_DIR" "${setup_args[@]}"
 
     ninja -C "$bdir" -j "$JOBS" \
         src/gallium/targets/wgl/libgallium_wgl.dll \

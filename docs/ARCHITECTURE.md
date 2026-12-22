@@ -7,7 +7,7 @@ Three distinct mechanisms drive competitive macOS frame pacing and input respons
 | Mechanism | Where It Belongs | Why |
 |---|---|---|
 | **Asynchronous latest-completed-frame presentation** (decoupling `CAMetalLayer.nextDrawable` via private intermediate textures + dedicated `USER_INTERACTIVE` queue) | **Inside the Vulkan ICD** (`MoltenVK` / `Mesa KosmicKrisp`) and in **`libhedgehog` (`hwsi_presenter.h`)** for native Metal apps | Avoids Vulkan `VK_IMAGE_LAYOUT_PRESENT_SRC_KHR` proxy rewriting, binary semaphore host-signaling hacks, and Hardened Runtime / direct-linkage loader bypasses |
-| **Closed-loop pre-input VSync JIT pacing** (shifting residual acquire/submit wait *before* input sampling) | **Explicit pre-input call** via `libhedgehog` (`hwsi_pacer.h`) or `VK_AMD_anti_lag` / `VK_NV_low_latency2` markers in `VK_LAYER_HEDGEHOG_macos_latency` | Only reduces click-to-photon when sleep runs *before* input polling; sleeping blindly inside `vkAcquireNextImageKHR` worsens latency for input-first games |
+| **Closed-loop pre-input VSync JIT pacing** (shifting residual acquire/submit wait *before* input sampling) | **Explicit pre-input call** via `libhedgehog` (`hwsi_pacer.h`) or `VK_AMD_anti_lag` input markers in `VK_LAYER_HEDGEHOG_macos_latency` | Only reduces click-to-photon when sleep runs *before* input polling; sleeping blindly inside `vkAcquireNextImageKHR` worsens latency for input-first games |
 | **Raw unaccelerated mouse deltas & scoped real-time QoS** | **SDL3 upstream** + **`libhedgehog` (`hwsi_input.h`)** | Vulkan has no input API; `setMouseCoalescingEnabled` and `NSActivityLatencyCritical` must be capture/focus-scoped by the app or windowing layer |
 
 ---
@@ -42,10 +42,12 @@ Reference measurements on base Apple M4 Mac mini (10-core GPU, 16 GB Unified, ma
 - Feedback signal: `observed_block_ms = max(acquire_wait_ms, submit_block_ms)` (crucial on MoltenVK where lazy `nextDrawable()` surfaces inside `vkQueueSubmit`!).
 - Default servo parameters: target `2.00 ms`, increase threshold `2.25 ms`, low guard `1.20 ms`, max step up `1.50 ms`, hard cap `15.00 ms`.
 - Interruptible wait: uses cancellation-aware wait / precision `mach_wait_until()` (macOS) or `clock_nanosleep()` (Linux) and reports actual `last_wake_overshoot_ns`.
-- Resets immediately on resize, mode change, focus regain, or dropped-frame spike.
+- Call `hwsi_pacer_reset()` on resize, mode change, focus regain, or a dropped-frame spike. Reset and successful reconfiguration interrupt active waits without letting them overwrite new timing state.
+- The layer tracks feedback per swapchain. Device-wide input markers use one successful target from the latest present batch, preferring FIFO. Submit and pipeline timings follow the most recent successful acquire or the sole live swapchain.
+- Acquire pacing requires both `HEDGEHOGWSI_LAYER_ACQUIRE_PACING=1` and enabled layer pacing. Only infinite-timeout acquires are eligible.
 
 ### 3. Capture-Scoped Raw Input & Scoped QoS (`hwsi_input`)
-- `[NSEvent setMouseCoalescingEnabled:NO]` is applied **only** while captured; the prior value is saved and restored on uncapture, focus loss, or `hwsi_input_destroy()`.
+- The first capture requesting coalescing suppression saves the process setting and calls `[NSEvent setMouseCoalescingEnabled:NO]`. The last such capture restores it on uncapture or destruction. Call `hwsi_input_set_capture(input, false)` on focus loss.
 - `CGEvent` integer deltas (`kCGMouseEventDeltaX/Y`) are read from the app's own `NSEvent` without any `CGEventTap` (zero Accessibility / Input Monitoring permission prompts).
-- Opt-in `GCMouse` uses a coherent capture-generation gate and guards against macOS repeated scroll-wheel callback drops (SDL issue #15286).
+- Opt-in `GCMouse` shares one serial dispatcher across inputs, checks each capture generation and guards against macOS repeated scroll-wheel callback drops (SDL issue #15286).
 - `NSActivityLatencyCritical` is exposed only as a focus-scoped token so App Nap functions normally when backgrounded.

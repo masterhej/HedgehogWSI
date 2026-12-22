@@ -2,7 +2,6 @@
 build/
 out/
 .cache/
-.agy-router/
 *.o
 *.obj
 *.a

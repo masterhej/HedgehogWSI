@@ -330,22 +330,14 @@ struct HwsiPacer {
         return cancel_requested || cancel_epoch_ != start_epoch;
     }
 
-    void record_wait_timing(bool did_wait,
-                            std::uint64_t start_ns,
+    void record_wait_timing(std::uint64_t slept_ns,
                             std::uint64_t deadline_ns,
                             std::uint64_t end_ns,
-                            std::uint64_t cap_interval_ns,
-                            bool cancelled) {
-        last_slept_ns = 0u;
-        last_wake_overshoot_ns = 0u;
-        if (did_wait && end_ns >= start_ns) {
-            last_slept_ns = end_ns - start_ns;
-        }
-        if (did_wait && end_ns > deadline_ns) {
-            last_wake_overshoot_ns = end_ns - deadline_ns;
-        }
+                            std::uint64_t cap_interval_ns) {
+        last_slept_ns = slept_ns;
+        last_wake_overshoot_ns = slept_ns && end_ns > deadline_ns ? end_ns - deadline_ns : 0u;
         // Carry small wake errors forward without catching up missed intervals.
-        const bool on_schedule = !cancelled && end_ns >= deadline_ns &&
+        const bool on_schedule = end_ns >= deadline_ns &&
                                  end_ns - deadline_ns < cap_interval_ns;
         last_wait_wake_ns_ = on_schedule ? deadline_ns : end_ns;
         has_last_wait_wake_ = true;
@@ -425,6 +417,8 @@ struct HwsiPacer {
     }
 
     void reset_cadence_locked() {
+        last_wait_wake_ns_ = 0u;
+        has_last_wait_wake_ = false;
         cadence_accumulator_ = 0u;
         last_quantized_vblanks = 0u;
         pending_target_interval_ms = 0.0;
@@ -523,8 +517,6 @@ struct HwsiPacer {
         total_pipeline_compile_ns = 0u;
         prev_presented_ns = 0u;
         has_prev_presented = false;
-        last_wait_wake_ns_ = 0u;
-        has_last_wait_wake_ = false;
         cancel_requested = false;
         reset_cadence_locked();
     }
@@ -612,8 +604,12 @@ void hwsi_pacer_reset(HwsiPacer *pacer) {
     if (pacer == nullptr) {
         return;
     }
-    std::lock_guard<std::mutex> lock(pacer->mu);
-    pacer->reset_locked();
+    {
+        std::lock_guard<std::mutex> lock(pacer->mu);
+        ++pacer->cancel_epoch_;
+        pacer->reset_locked();
+    }
+    pacer->cv.notify_all();
 }
 
 HwsiResult hwsi_pacer_reconfigure(HwsiPacer *pacer, const HwsiPacerConfig *cfg) {
@@ -621,18 +617,23 @@ HwsiResult hwsi_pacer_reconfigure(HwsiPacer *pacer, const HwsiPacerConfig *cfg) 
     if (pacer == nullptr || !copy_valid_config(cfg, normalized_cfg)) {
         return HWSI_ERROR_INVALID_ARGUMENT;
     }
-    std::lock_guard<std::mutex> lock(pacer->mu);
-    const bool cadence_changed = pacer->cfg.mode != normalized_cfg.mode ||
-                                 pacer->cfg.target_fps != normalized_cfg.target_fps ||
-                                 pacer->cfg.display_hz != normalized_cfg.display_hz;
-    pacer->cfg = normalized_cfg;
-    pacer->delay_ms = std::clamp(pacer->delay_ms, 0.0, pacer->cfg.max_delay_ms);
-    if (pacer->cfg.mode == HWSI_PACER_MODE_OFF) {
-        pacer->delay_ms = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(pacer->mu);
+        ++pacer->cancel_epoch_;
+        const bool cadence_changed = pacer->cfg.mode != normalized_cfg.mode ||
+                                     pacer->cfg.target_fps != normalized_cfg.target_fps ||
+                                     pacer->cfg.display_hz != normalized_cfg.display_hz ||
+                                     pacer->cfg.min_frame_interval_ms != normalized_cfg.min_frame_interval_ms;
+        pacer->cfg = normalized_cfg;
+        pacer->delay_ms = std::clamp(pacer->delay_ms, 0.0, pacer->cfg.max_delay_ms);
+        if (pacer->cfg.mode == HWSI_PACER_MODE_OFF) {
+            pacer->delay_ms = 0.0;
+        }
+        if (cadence_changed) {
+            pacer->reset_cadence_locked();
+        }
     }
-    if (cadence_changed) {
-        pacer->reset_cadence_locked();
-    }
+    pacer->cv.notify_all();
     return HWSI_OK;
 }
 
@@ -642,6 +643,12 @@ HwsiResult hwsi_pacer_wait_before_input(HwsiPacer *pacer, std::uint64_t *out_sle
     }
 
     std::unique_lock<std::mutex> lock(pacer->mu);
+    if (pacer->cancel_requested) {
+        if (out_slept_ns) {
+            *out_slept_ns = 0u;
+        }
+        return HWSI_ERROR_CANCELLED;
+    }
     const std::uint64_t start_ns = hwsi_now_ns();
     const std::uint64_t start_epoch = pacer->cancel_epoch_;
     const auto cap_interval_ns = pacer->has_last_wait_wake_
@@ -649,7 +656,7 @@ HwsiResult hwsi_pacer_wait_before_input(HwsiPacer *pacer, std::uint64_t *out_sle
     const auto delay_ns = pacer->composed_delay_ns_locked(start_ns, cap_interval_ns);
     const std::uint64_t deadline_ns = saturating_add_u64(start_ns, delay_ns);
 
-    const bool should_wait = delay_ns != 0u && !pacer->cancel_requested;
+    const bool should_wait = delay_ns != 0u;
     if (should_wait) {
         const std::uint64_t remaining_ns = deadline_ns - start_ns;
         if (remaining_ns > kPrecisionTailNs) {
@@ -667,12 +674,17 @@ HwsiResult hwsi_pacer_wait_before_input(HwsiPacer *pacer, std::uint64_t *out_sle
     }
 
     const std::uint64_t end_ns = hwsi_now_ns();
-    const bool cancelled = pacer->cancel_is_active(start_epoch);
-    pacer->record_wait_timing(should_wait, start_ns, deadline_ns, end_ns, cap_interval_ns, cancelled);
+    const auto slept_ns = should_wait && end_ns >= start_ns ? end_ns - start_ns : 0u;
     if (out_slept_ns != nullptr) {
-        *out_slept_ns = pacer->last_slept_ns;
+        *out_slept_ns = slept_ns;
     }
-    return cancelled ? HWSI_ERROR_CANCELLED : HWSI_OK;
+    // The caller still gets the elapsed time, but an interrupted wait must
+    // never restore a stale cadence anchor or overwrite newer telemetry.
+    if (pacer->cancel_is_active(start_epoch)) {
+        return HWSI_ERROR_CANCELLED;
+    }
+    pacer->record_wait_timing(slept_ns, deadline_ns, end_ns, cap_interval_ns);
+    return HWSI_OK;
 }
 
 std::uint64_t hwsi_pacer_recommended_delay_ns(const HwsiPacer *pacer) {

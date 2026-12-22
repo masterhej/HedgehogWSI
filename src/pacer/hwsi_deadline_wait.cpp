@@ -103,6 +103,8 @@ const char *hwsi_result_string(HwsiResult result) {
         return "HWSI_ERROR_CANCELLED";
     case HWSI_ERROR_DEVICE_LOST:
         return "HWSI_ERROR_DEVICE_LOST";
+    case HWSI_ERROR_INTERNAL:
+        return "HWSI_ERROR_INTERNAL";
     default:
         return "HWSI_ERROR_UNKNOWN";
     }

@@ -22,7 +22,7 @@
 
 // Pacing and telemetry only. This layer never creates a proxy swapchain,
 // never rewrites VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, and never sleeps inside
-// acquire unless HEDGEHOGWSI_LAYER_ACQUIRE_PACING=1.
+// acquire unless explicitly enabled for an infinite timeout.
 
 #ifndef VK_AMD_anti_lag
 #define VK_AMD_anti_lag 1
@@ -132,7 +132,8 @@ inline bool pacing_enabled() {
 }
 
 inline bool acquire_pacing_enabled() {
-    return env_flag("HEDGEHOGWSI_LAYER_ACQUIRE_PACING", false);
+    const char *value = std::getenv("HEDGEHOGWSI_LAYER_ACQUIRE_PACING");
+    return value && std::strcmp(value, "1") == 0;
 }
 
 inline const char *telemetry_path_env() {
@@ -427,9 +428,20 @@ public:
         return wait_for_input_delay();
     }
 
-    // Default off. Input-first games are never stalled in acquire unless opted in.
-    std::uint64_t maybe_acquire_pace() {
-        if (!acquire_pacing_enabled()) {
+    void cancel_wait() {
+        hwsi_pacer_cancel_wait(pacer_);
+    }
+
+    void discard_pending_frame() {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_acquire_ns_ = 0;
+        last_submit_ns_ = 0;
+        pending_pipeline_compile_ns_ = 0;
+    }
+
+    // Never use any of the application's finite timeout budget for pacing.
+    std::uint64_t maybe_acquire_pace(std::uint64_t timeout) {
+        if (timeout != UINT64_MAX || !pacing_enabled() || !acquire_pacing_enabled()) {
             return 0;
         }
         return wait_for_input_delay();

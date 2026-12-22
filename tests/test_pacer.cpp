@@ -1,3 +1,4 @@
+#include "hedgehogwsi/hwsi_input.h"
 #include "hedgehogwsi/hwsi_pacer.h"
 
 #include <algorithm>
@@ -18,8 +19,8 @@ constexpr unsigned char kExtensionSentinelByte = 0xA5u;
 int g_failures = 0;
 
 static_assert(HWSI_VERSION_MAJOR == 0u, "HWSI_VERSION_MAJOR must be 0");
-static_assert(HWSI_VERSION_MINOR == 5u, "HWSI_VERSION_MINOR must be 5");
-static_assert(HWSI_VERSION_PATCH == 1u, "HWSI_VERSION_PATCH must be 1");
+static_assert(HWSI_VERSION_MINOR == 6u, "HWSI_VERSION_MINOR must be 6");
+static_assert(HWSI_VERSION_PATCH == 0u, "HWSI_VERSION_PATCH must be 0");
 
 struct ExtendedPacerConfig {
     HwsiPacerConfig base;
@@ -186,10 +187,15 @@ bool read_telemetry(HwsiPacer *pacer, HwsiPacerTelemetry &telemetry) {
     return hwsi_pacer_get_telemetry(pacer, &telemetry) == HWSI_OK;
 }
 
-void test_version_macros() {
-    CHECK(HWSI_VERSION_MAJOR == 0u);
-    CHECK(HWSI_VERSION_MINOR == 5u);
-    CHECK(HWSI_VERSION_PATCH == 1u);
+void test_qos_roles() {
+    CHECK(hwsi_qos_set_current_thread(static_cast<HwsiThreadRole>(99)) == HWSI_ERROR_INVALID_ARGUMENT);
+    CHECK(hwsi_qos_set_current_thread(HWSI_THREAD_ROLE_MAX_ENUM) == HWSI_ERROR_INVALID_ARGUMENT);
+#if !defined(__APPLE__)
+    for (const auto role : {HWSI_THREAD_ROLE_DEFAULT, HWSI_THREAD_ROLE_RENDER_WORKER,
+                            HWSI_THREAD_ROLE_PRESENTER_WORKER, HWSI_THREAD_ROLE_INPUT_WORKER}) {
+        CHECK(hwsi_qos_set_current_thread(role) == HWSI_ERROR_UNSUPPORTED);
+    }
+#endif
 }
 
 void test_abi_rejects_null_and_undersized_structs() {
@@ -605,6 +611,50 @@ void test_concurrent_cancel_clear_is_not_swallowed() {
         CHECK(cancel_then_clear_wakes_waiter(pacer));
         hwsi_pacer_clear_cancel(pacer);
     }
+    hwsi_pacer_destroy(pacer);
+}
+
+void test_interrupt_active_wait(bool reconfigure) {
+    auto cfg = default_config();
+    cfg.target_fps = 1.0;
+    cfg.display_hz = 60.0;
+    HwsiPacer *pacer = create_pacer_or_null(cfg);
+    CHECK(pacer != nullptr);
+    if (!pacer) {
+        return;
+    }
+    CHECK(hwsi_pacer_wait_before_input(pacer, nullptr) == HWSI_OK);
+    HwsiResult result = HWSI_OK;
+    std::uint64_t slept_ns = 0;
+    const auto start = hwsi_now_ns();
+    std::thread waiter([&] { result = hwsi_pacer_wait_before_input(pacer, &slept_ns); });
+    // The second wait consumes the first cadence step under the pacer lock.
+    // Seeing it in telemetry proves the waiter has released that lock.
+    HwsiPacerTelemetry telemetry{};
+    while (read_telemetry(pacer, telemetry) && telemetry.last_quantized_vblanks == 0 &&
+           hwsi_now_ns() - start < ms_to_ns(500)) {
+        std::this_thread::yield();
+    }
+    CHECK(telemetry.last_quantized_vblanks == 60);
+    if (reconfigure) {
+        // Keep the explicit cap. A mode change must discard its old anchor.
+        cfg.mode = HWSI_PACER_MODE_OFF;
+        CHECK(hwsi_pacer_reconfigure(pacer, &cfg) == HWSI_OK);
+    } else {
+        hwsi_pacer_reset(pacer);
+    }
+    waiter.join();
+    CHECK(result == HWSI_ERROR_CANCELLED);
+    CHECK(hwsi_now_ns() - start < ms_to_ns(750));
+    CHECK(slept_ns < ms_to_ns(750));
+    CHECK(read_telemetry(pacer, telemetry));
+    CHECK(telemetry.mode == cfg.mode);
+    CHECK(telemetry.current_delay_ns == 0);
+    CHECK(telemetry.last_slept_ns == 0);
+    CHECK(telemetry.last_wake_overshoot_ns == 0);
+    CHECK(telemetry.last_quantized_vblanks == 0);
+    CHECK(hwsi_pacer_wait_before_input(pacer, &slept_ns) == HWSI_OK);
+    CHECK(slept_ns == 0);
     hwsi_pacer_destroy(pacer);
 }
 
@@ -1073,7 +1123,7 @@ void test_pipeline_compile_stall_outlier_immunity() {
 } // namespace
 
 int main() {
-    test_version_macros();
+    test_qos_roles();
     test_default_config_write_bounds();
     test_auto_refresh_jitter_preserves_cadence();
     test_wait_only_cadence_preview();
@@ -1090,6 +1140,8 @@ int main() {
     test_post_drop_gap_does_not_corrupt_refresh_ema();
     test_reset_clears_cancel_request();
     test_concurrent_cancel_clear_is_not_swallowed();
+    test_interrupt_active_wait(false);
+    test_interrupt_active_wait(true);
     test_absurd_millisecond_config_is_rejected();
     test_non_fifo_zeroes_vsync_delay_and_deadline_wait();
     test_v1_sized_h2_structs_are_backward_compatible();

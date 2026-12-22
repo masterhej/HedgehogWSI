@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HedgehogWSI VERSION 0.5.1 LANGUAGES C CXX)
+project(HedgehogWSI VERSION 0.6.0 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJC OBJCXX)
@@ -10,6 +10,9 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(HWSI_BUILD_LAYER "Build VK_LAYER_HEDGEHOG_macos_latency Vulkan explicit layer" ON)
@@ -51,12 +54,13 @@ target_include_directories(hedgehog
         ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+set(HWSI_SDK_COMPILE_OPTIONS)
 if(APPLE)
-    target_compile_options(hedgehog PRIVATE
+    list(APPEND HWSI_SDK_COMPILE_OPTIONS
         $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
         $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>
     )
-    target_link_libraries(hedgehog PUBLIC
+    set(HWSI_APPLE_FRAMEWORKS
         "-framework Foundation"
         "-framework Metal"
         "-framework QuartzCore"
@@ -64,14 +68,16 @@ if(APPLE)
         "-framework CoreGraphics"
         "-framework GameController"
     )
+    target_link_libraries(hedgehog PUBLIC ${HWSI_APPLE_FRAMEWORKS})
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(hedgehog PUBLIC Threads::Threads)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(hedgehog PRIVATE -Wall -Wextra -Wpedantic)
+    list(APPEND HWSI_SDK_COMPILE_OPTIONS -Wall -Wextra -Wpedantic)
 endif()
+target_compile_options(hedgehog PRIVATE ${HWSI_SDK_COMPILE_OPTIONS})
 
 # ---- Vulkan Explicit Pacing & Telemetry Layer ----
 if(HWSI_BUILD_LAYER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/layer/hwsi_layer.cpp")
@@ -80,6 +86,7 @@ if(HWSI_BUILD_LAYER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/layer/hwsi_layer
         add_library(VkLayer_hedgehog_macos_latency SHARED
             src/layer/hwsi_layer.cpp
         )
+        target_compile_definitions(VkLayer_hedgehog_macos_latency PRIVATE VK_ENABLE_BETA_EXTENSIONS)
         target_include_directories(VkLayer_hedgehog_macos_latency PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -127,6 +134,14 @@ endif()
 if(HWSI_BUILD_TESTS)
     enable_testing()
 
+    add_executable(test_c11_headers tests/test_c11_headers.c)
+    set_target_properties(test_c11_headers PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_include_directories(test_c11_headers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(test_c11_headers PRIVATE -Wall -Wextra -pedantic-errors)
+    endif()
+    add_test(NAME test_c11_headers COMMAND test_c11_headers)
+
     if(UNIX)
         add_test(NAME test_notproton_schema
             COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_notproton_schema.py")
@@ -156,16 +171,28 @@ if(HWSI_BUILD_TESTS)
 
     if(TARGET VkLayer_hedgehog_macos_latency AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_layer_pacer.cpp")
         add_executable(test_layer_pacer tests/test_layer_pacer.cpp)
+        target_compile_definitions(test_layer_pacer PRIVATE VK_ENABLE_BETA_EXTENSIONS)
         target_include_directories(test_layer_pacer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_link_libraries(test_layer_pacer PRIVATE hedgehog Vulkan::Vulkan)
+        target_link_libraries(test_layer_pacer PRIVATE hedgehog Vulkan::Vulkan ${CMAKE_DL_LIBS})
+        add_dependencies(test_layer_pacer VkLayer_hedgehog_macos_latency)
         add_test(NAME test_layer_pacer COMMAND test_layer_pacer)
     endif()
 
     if(APPLE)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_metal_presenter_macos.mm")
-            add_executable(test_metal_presenter_macos tests/test_metal_presenter_macos.mm)
-            target_compile_options(test_metal_presenter_macos PRIVATE -fobjc-arc)
-            target_link_libraries(test_metal_presenter_macos PRIVATE hedgehog)
+            # Build the SDK sources once for this executable so only the
+            # instrumented presenter is linked and the SDK stays hook-free.
+            add_executable(test_metal_presenter_macos
+                tests/test_metal_presenter_macos.mm
+                ${HWSI_SDK_SOURCES}
+            )
+            target_include_directories(test_metal_presenter_macos PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
+            )
+            target_compile_definitions(test_metal_presenter_macos PRIVATE HWSI_METAL_PRESENTER_TESTS)
+            target_compile_options(test_metal_presenter_macos PRIVATE ${HWSI_SDK_COMPILE_OPTIONS})
+            target_link_libraries(test_metal_presenter_macos PRIVATE ${HWSI_APPLE_FRAMEWORKS})
             add_test(NAME test_metal_presenter_macos COMMAND test_metal_presenter_macos)
         endif()
 

@@ -15,7 +15,7 @@ ANGLE_REPO="${HWSI_ANGLE_REPO:-https://chromium.googlesource.com/angle/angle}"
 ANGLE_COMMIT="${HWSI_ANGLE_COMMIT:-dd43f14fc4a2c80a01bf622e8d41a5bdb0e09342}"
 PATCH_DIR="$SCRIPT_DIR/patches"
 
-ANGLE_DIR="$REPO_ROOT/.cache/angle-metal-src"
+ANGLE_SOURCE=""
 BUILD_DIR="$REPO_ROOT/build/angle-metal"
 OUT_DIR="$REPO_ROOT/out/angle-build"
 ARCH="arm64"
@@ -28,7 +28,7 @@ Usage: build_angle_macos.sh [options]
 
 Options:
   --arch arm64|x86_64|universal  Target macOS architecture (default: arm64)
-  --angle-dir <dir>              Use an existing ANGLE checkout (default: .cache/angle-metal-src)
+  --angle-dir <dir>              Read the pinned commit from a local ANGLE checkout
   --out-dir <dir>                Output directory (default: out/angle-build)
   --clean                        Clean build directory before configuring
   --jobs N                       Parallel ninja jobs (default: sysctl hw.ncpu)
@@ -44,7 +44,7 @@ die() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --arch) ARCH="$2"; shift 2 ;;
-        --angle-dir) ANGLE_DIR="$2"; shift 2 ;;
+        --angle-dir) ANGLE_SOURCE="$2"; shift 2 ;;
         --out-dir) OUT_DIR="$2"; shift 2 ;;
         --clean) CLEAN="1"; shift ;;
         --jobs) JOBS="$2"; shift 2 ;;
@@ -63,16 +63,24 @@ if [[ -z "$JOBS" ]]; then
 fi
 
 ensure_angle_source() {
-    mkdir -p "$ANGLE_DIR"
-    if [[ ! -d "$ANGLE_DIR/.git" ]]; then
-        git -C "$ANGLE_DIR" init -q
-        git -C "$ANGLE_DIR" remote add origin "$ANGLE_REPO"
+    # A supplied checkout is only a fetch source. Never patch, reset or clean it.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+    local source="$ANGLE_REPO"
+    if [[ -n "$ANGLE_SOURCE" ]]; then
+        source="$(cd -- "$ANGLE_SOURCE" && pwd -P)" || die "Invalid ANGLE checkout"
+        git -C "$source" cat-file -e "${ANGLE_COMMIT}^{commit}" || die "Missing pinned ANGLE commit"
     fi
-    if ! git -C "$ANGLE_DIR" cat-file -e "${ANGLE_COMMIT}^{commit}" 2>/dev/null; then
-        git -C "$ANGLE_DIR" fetch --depth 1 origin "$ANGLE_COMMIT"
+    mkdir -p "$REPO_ROOT/.cache"
+    ANGLE_DIR="$(mktemp -d "$REPO_ROOT/.cache/angle-metal-src.XXXXXXXX")"
+    trap 'rm -rf -- "$ANGLE_DIR"' EXIT
+    git -C "$ANGLE_DIR" init -q
+    if [[ -n "$ANGLE_SOURCE" ]]; then
+        git -C "$ANGLE_DIR" fetch --depth 1 \
+            --upload-pack="git -c uploadpack.allowAnySHA1InWant=true upload-pack" -- "$source" "$ANGLE_COMMIT"
+    else
+        git -C "$ANGLE_DIR" fetch --depth 1 -- "$source" "$ANGLE_COMMIT"
     fi
-    git -C "$ANGLE_DIR" checkout --force --detach "$ANGLE_COMMIT"
-    git -C "$ANGLE_DIR" clean -fdx
+    git -C "$ANGLE_DIR" checkout --detach FETCH_HEAD
 
     local patch
     shopt -s nullglob

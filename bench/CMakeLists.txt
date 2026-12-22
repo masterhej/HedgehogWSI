@@ -1,5 +1,37 @@
 cmake_minimum_required(VERSION 3.24)
 
+if(APPLE)
+    add_executable(hedgehogwsi-metal-bench metal_present_bench.mm)
+    set_target_properties(hedgehogwsi-metal-bench PROPERTIES
+        OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
+    target_compile_options(hedgehogwsi-metal-bench PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic)
+    target_link_libraries(hedgehogwsi-metal-bench PRIVATE HedgehogWSI::hedgehog)
+    if(HWSI_BUILD_TESTS)
+        enable_testing()
+        # End with --help so argument checks never open a window.
+        add_test(NAME hedgehogwsi_metal_bench_options COMMAND hedgehogwsi-metal-bench
+            --mode async-mailbox --width 640 --height 360 --seconds 0.5 --warmup 0
+            --fill-passes 2 --slots 6 --max-drawables 2 --pixel-format rgba16f --help)
+        add_test(NAME hedgehogwsi_metal_bench_short_help COMMAND hedgehogwsi-metal-bench -h)
+        set_tests_properties(hedgehogwsi_metal_bench_short_help PROPERTIES
+            PASS_REGULAR_EXPRESSION "hedgehogwsi-metal-bench .*options")
+        add_test(NAME hedgehogwsi_metal_bench_invalid_duration
+            COMMAND hedgehogwsi-metal-bench --seconds nan --help)
+        add_test(NAME hedgehogwsi_metal_bench_missing_path
+            COMMAND hedgehogwsi-metal-bench --json --help)
+        add_test(NAME hedgehogwsi_metal_bench_missing_path_short
+            COMMAND hedgehogwsi-metal-bench --json -h --help)
+        set_tests_properties(hedgehogwsi_metal_bench_invalid_duration
+            hedgehogwsi_metal_bench_missing_path hedgehogwsi_metal_bench_missing_path_short
+            PROPERTIES WILL_FAIL TRUE)
+    endif()
+
+    option(HWSI_BUILD_VULKAN_BENCH "Also build the Vulkan and SDL3 benchmark" ON)
+    if(NOT HWSI_BUILD_VULKAN_BENCH)
+        return()
+    endif()
+endif()
+
 find_package(Vulkan REQUIRED)
 
 option(HWSI_FETCH_SDL3 "Fetch minimal static SDL3 via FetchContent if not installed" OFF)
