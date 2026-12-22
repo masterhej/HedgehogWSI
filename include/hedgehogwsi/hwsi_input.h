@@ -51,12 +51,14 @@ HWSI_API void hwsi_input_default_config(HwsiInputConfig *out_cfg);
 HWSI_API HwsiResult hwsi_input_create(const HwsiInputConfig *cfg, HwsiInput **out_input);
 HWSI_API void hwsi_input_destroy(HwsiInput *input);
 
-/* Toggles relative-capture state. Safe to call on focus gain/loss; restores prior
- * mouse coalescing state whenever capture becomes false. */
+/* Toggles relative capture on focus gain/loss and restores prior mouse coalescing
+ * on release. Call on the main thread when toggling AppKit mouse coalescing. */
 HWSI_API HwsiResult hwsi_input_set_capture(HwsiInput *input, bool captured);
 
-/* Reads unaccelerated integer CGEvent deltas from an opaque NSEvent* (or NSApp.currentEvent
- * when ns_event is NULL). Requires zero Accessibility / Input Monitoring permissions. */
+/* Reads integer CGEvent deltas (kCGMouseEventDeltaX/Y) from an opaque NSEvent*
+ * (NSApp.currentEvent if NULL), unscaled by the display backing scale. Requires
+ * no Accessibility or Input Monitoring permissions. For hardware HID deltas
+ * that bypass OS pointer acceleration, use HWSI_MOUSE_MODE_GCMOUSE. */
 HWSI_API HwsiResult hwsi_input_read_cgevent_delta(HwsiInput *input,
                                                void *ns_event,
                                                HwsiRawMouseSample *out_sample);

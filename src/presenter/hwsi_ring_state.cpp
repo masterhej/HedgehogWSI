@@ -29,7 +29,7 @@ HwsiResult defaultPresenterConfig(HwsiPresenterConfig *out) {
     out->struct_size = sizeof(*out);
     out->pixel_format = HWSI_PIXEL_FORMAT_BGRA8_UNORM;
     out->slot_count = kMinimumSlotCount;
-    out->max_drawable_count = 3;
+    out->max_drawable_count = 2;
     out->mode = HWSI_PRESENT_MODE_IMMEDIATE_ASYNC;
     out->framebuffer_only_drawable = true;
     out->enable_presented_telemetry = true;

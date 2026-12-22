@@ -1,5 +1,6 @@
 // Native Metal comparison of direct presentation and the asynchronous
 // latest-completed-frame presenter. Run each mode with the same workload.
+#include "hedgehogwsi/hwsi_pacer.h"
 #include "hedgehogwsi/hwsi_presenter.h"
 
 #import <AppKit/AppKit.h>
@@ -31,10 +32,12 @@ struct Mode {
     const char *name;
     bool async;
     bool vsync;
+    bool paced = false;
 };
 
 constexpr Mode kModes[] = {
     {"direct-vsync", false, true},
+    {"direct-vsync-paced", false, true, true},
     {"direct-immediate", false, false},
     {"async-immediate", true, false},
     {"async-mailbox", true, true},
@@ -60,7 +63,7 @@ struct Options {
     uint32_t height = 720;
     uint32_t passes = 1;
     uint32_t slots = 4;
-    uint32_t drawables = 3;
+    uint32_t drawables = 2;
     double seconds = 5;
     double warmup = 1;
     const char *json = nullptr;
@@ -68,14 +71,14 @@ struct Options {
 
 void Usage() {
     std::puts("hedgehogwsi-metal-bench [options]\n"
-              "  --mode direct-vsync|direct-immediate|async-immediate|async-mailbox\n"
+              "  --mode direct-vsync|direct-vsync-paced|direct-immediate|async-immediate|async-mailbox\n"
               "  --width N --height N (1..16384) --fill-passes N (1..4096)\n"
               "  --seconds S (0 < S <= 3600) --warmup S (0..3600)\n"
               "  --slots N (4..256) --max-drawables 2|3\n"
               "  --pixel-format bgra8|bgra8_srgb|rgba16f|rgb10a2\n"
               "  --json <path>\n"
               "  -h, --help\n"
-              "Defaults: direct-vsync, 1280x720 bgra8, 1 pass, 4 slots, 3 drawables, 1s warmup, 5s run.");
+              "Defaults: direct-vsync, 1280x720 bgra8, 1 pass, 4 slots, 2 drawables, 1s warmup, 5s run.");
 }
 
 template <typename T, size_t N>
@@ -141,6 +144,12 @@ void Check(HwsiResult result, const char *operation) {
     }
 }
 
+double MediaToSteadyOffsetNs() {
+    const uint64_t before = hwsi_now_ns();
+    const double media_ns = CACurrentMediaTime() * 1e9;
+    return static_cast<double>(before) + (hwsi_now_ns() - before) * 0.5 - media_ns;
+}
+
 struct Session {
     Options opt;
     id<MTLDevice> device = nil;
@@ -150,18 +159,36 @@ struct Session {
     id<MTLRenderPipelineState> pipeline = nil;
     id<MTLSharedEvent> event = nil;
     HwsiPresenter *presenter = nullptr;
+    HwsiPacer *pacer = nullptr;
+    // Only direct drawables need conversion. Async receipts already use
+    // hwsi_now_ns()'s steady clock, including across warmup and measurement.
+    double media_to_steady_ns = 0;
+    NSInteger display_refresh_hz = 0;
     uint64_t next_id = 1;
 
     explicit Session(Options options) : opt(options) {}
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
     ~Session() {
+        hwsi_pacer_destroy(pacer);
         hwsi_presenter_destroy(presenter);
         if (window.isVisible) {
             [window close];
         }
     }
 };
+
+void ActivateApp() {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+        return;
+    }
+#endif
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 140000
+    [NSApp activateIgnoringOtherApps:YES];
+#endif
+}
 
 void OpenWindow(Session &s) {
     [NSApplication sharedApplication];
@@ -170,14 +197,21 @@ void OpenWindow(Session &s) {
     const auto &opt = s.opt;
     NSScreen *screen = [NSScreen mainScreen];
     if (!screen) {
+        screen = NSScreen.screens.firstObject;
+    }
+    if (!screen) {
         throw std::runtime_error("A display is required for the presentation benchmark");
+    }
+    if (@available(macOS 12.0, *)) {
+        s.display_refresh_hz = screen.maximumFramesPerSecond;
     }
     const CGFloat scale = std::max(CGFloat(1), screen.backingScaleFactor);
     const NSRect bounds = NSMakeRect(0, 0, opt.width / scale, opt.height / scale);
     s.window = [[NSWindow alloc] initWithContentRect:bounds
                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                             backing:NSBackingStoreBuffered
-                                              defer:NO];
+                                              defer:NO
+                                             screen:screen];
     s.layer = [CAMetalLayer layer];
     if (!s.window.contentView || !s.layer) {
         throw std::runtime_error("Could not create a Cocoa window and Metal layer");
@@ -199,6 +233,7 @@ void OpenWindow(Session &s) {
     s.layer.drawableSize = CGSizeMake(opt.width, opt.height);
     [s.window center];
     [s.window makeKeyAndOrderFront:nil];
+    ActivateApp();
     [CATransaction flush];
 }
 
@@ -259,6 +294,13 @@ void Initialize(Session &s) {
     OpenWindow(s);
     s.pipeline = BuildPipeline(s.device, s.opt.format->metal);
     if (!s.opt.mode->async) {
+        s.media_to_steady_ns = MediaToSteadyOffsetNs();
+        if (s.opt.mode->paced) {
+            HwsiPacerConfig cfg{};
+            hwsi_pacer_default_config(&cfg);
+            cfg.mode = HWSI_PACER_MODE_VSYNC_JIT;
+            Check(hwsi_pacer_create(&cfg, &s.pacer), "Pacer creation");
+        }
         return;
     }
     s.event = [s.device newSharedEvent];
@@ -305,6 +347,7 @@ constexpr uint64_t kDrainBudgetNs = 5'000'000'000ull;
 constexpr uint64_t kPollNs = 1'000'000ull;
 
 struct Frame {
+    uint64_t input_ns = 0;
     uint64_t submit_ns = 0;
     double submit_ms = 0;
     double render_ms = 0;
@@ -329,13 +372,18 @@ struct Phase {
     uint64_t last_pump_ns = 0;
     uint64_t max_gap_ns = 0;
     uint64_t nil_drawables = 0;
+    uint64_t jit_sleep_ns = 0;
+    uint64_t jit_waits = 0;
     double elapsed = 0;
     HwsiPresenterStats before{};
     HwsiPresenterStats after{};
 };
 
-uint64_t MediaNs(double time) {
-    const double ns = time * 1e9;
+uint64_t PresentedNs(double time, double media_to_steady_ns) {
+    if (!std::isfinite(time) || time <= 0) {
+        return 0;
+    }
+    const double ns = time * 1e9 + media_to_steady_ns;
     return ns > 0 && ns < static_cast<double>(UINT64_MAX) ? static_cast<uint64_t>(ns) : 0;
 }
 
@@ -354,9 +402,10 @@ void TrackRender(id<MTLCommandBuffer> buffer, std::shared_ptr<Samples> samples, 
     }];
 }
 
-void TrackDirect(id<CAMetalDrawable> drawable, std::shared_ptr<Samples> samples, Frame *frame) {
+void TrackDirect(id<CAMetalDrawable> drawable, std::shared_ptr<Samples> samples, Frame *frame,
+                 double media_to_steady_ns) {
     [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-        const auto timestamp = MediaNs(presented.presentedTime);
+        const auto timestamp = PresentedNs(presented.presentedTime, media_to_steady_ns);
         frame->receipt.presented_time_ns = timestamp;
         frame->receipt.was_dropped = timestamp == 0;
         ++samples->feedback;
@@ -390,7 +439,7 @@ void Collect(HwsiPresenter *presenter, Phase &phase) {
     }
 }
 
-void Pump(const Session &s, Phase &phase) {
+uint64_t Pump(const Session &s, Phase &phase) {
     const uint64_t now = hwsi_now_ns();
     phase.max_gap_ns = std::max(phase.max_gap_ns, now - phase.last_pump_ns);
     phase.last_pump_ns = now;
@@ -403,6 +452,7 @@ void Pump(const Session &s, Phase &phase) {
         }
         [NSApp sendEvent:event];
     }
+    const uint64_t input_ns = hwsi_now_ns();
     [NSApp updateWindows];
     if (!s.window.isVisible) {
         throw std::runtime_error("Benchmark window closed");
@@ -411,6 +461,7 @@ void Pump(const Session &s, Phase &phase) {
         throw std::runtime_error("Render command buffer failed");
     }
     Collect(s.presenter, phase);
+    return input_ns;
 }
 
 void SubmitAsync(const Session &s, Phase &phase, const HwsiPresenterSlot &slot, Frame &frame) {
@@ -463,29 +514,42 @@ bool Acquire(const Session &s, Phase &phase, Target &target) {
     return true;
 }
 
-void Draw(Session &s, Phase &phase) {
+void ObserveSubmission(const Session &s, uint64_t acquire_ns, uint64_t submit_ns) {
+    HwsiFrameFeedback feedback{};
+    feedback.struct_size = sizeof(feedback);
+    feedback.frame_id = s.next_id;
+    feedback.acquire_wait_ns = acquire_ns;
+    feedback.submit_block_ns = submit_ns;
+    feedback.is_fifo = true;
+    Check(hwsi_pacer_observe_frame(s.pacer, &feedback), "Pacer feedback");
+}
+
+void Draw(Session &s, Phase &phase, uint64_t input_ns) {
     Target target;
     if (!Acquire(s, phase, target)) {
         return;
     }
     id<MTLCommandBuffer> buffer = [s.queue commandBuffer];
-    const float time = static_cast<float>((hwsi_now_ns() - phase.start_ns) * 1e-9);
+    const float time = static_cast<float>((input_ns - phase.start_ns) * 1e-9);
     Encode(s, buffer, target.texture, time);
     auto &frame = phase.samples->frames.emplace_back();
+    frame.input_ns = input_ns;
     TrackRender(buffer, phase.samples, &frame);
     if (s.presenter) {
         [buffer encodeSignalEvent:s.event value:s.next_id];
         SubmitAsync(s, phase, target.slot, frame);
     } else {
         frame.receipt.acquire_wait_ns = target.wait_ns;
-        TrackDirect(target.drawable, phase.samples, &frame);
-        // Direct display and submission both use Core Animation media time.
-        frame.submit_ns = MediaNs(CACurrentMediaTime());
+        TrackDirect(target.drawable, phase.samples, &frame, s.media_to_steady_ns);
         [buffer presentDrawable:target.drawable];
+        frame.submit_ns = hwsi_now_ns();
     }
     [buffer commit];
-    ++s.next_id;
     const uint64_t now = hwsi_now_ns();
+    if (s.pacer) {
+        ObserveSubmission(s, target.wait_ns, now - frame.submit_ns);
+    }
+    ++s.next_id;
     frame.submit_ms = (now - phase.previous_submit_ns) * 1e-6;
     phase.previous_submit_ns = now;
 }
@@ -531,8 +595,14 @@ Phase RunPhase(Session &s, double seconds) {
     const uint64_t deadline = phase.start_ns + static_cast<uint64_t>(seconds * 1e9);
     do {
         @autoreleasepool {
-            Pump(s, phase);
-            Draw(s, phase);
+            if (s.pacer) {
+                uint64_t slept_ns = 0;
+                Check(hwsi_pacer_wait_before_input(s.pacer, &slept_ns), "Pre-input wait");
+                phase.jit_sleep_ns += slept_ns;
+                ++phase.jit_waits;
+            }
+            const uint64_t input_ns = Pump(s, phase);
+            Draw(s, phase, input_ns);
         }
     } while (hwsi_now_ns() < deadline);
     const uint64_t stop = hwsi_now_ns();
@@ -575,7 +645,8 @@ struct Distribution {
 struct Summary {
     Distribution submit;
     Distribution intervals;
-    Distribution age;
+    Distribution input_to_display;
+    Distribution submit_to_display;
     Distribution render;
     Distribution copy;
     Distribution wait;
@@ -602,8 +673,11 @@ struct Summary {
             return;
         }
         displayed.push_back(receipt.presented_time_ns);
+        if (frame.input_ns && receipt.presented_time_ns >= frame.input_ns) {
+            input_to_display.ms.push_back((receipt.presented_time_ns - frame.input_ns) * 1e-6);
+        }
         if (frame.submit_ns && receipt.presented_time_ns >= frame.submit_ns) {
-            age.ms.push_back((receipt.presented_time_ns - frame.submit_ns) * 1e-6);
+            submit_to_display.ms.push_back((receipt.presented_time_ns - frame.submit_ns) * 1e-6);
         }
     }
 
@@ -620,7 +694,8 @@ struct Summary {
         }
         submit.Sort();
         intervals.Sort();
-        age.Sort();
+        input_to_display.Sort();
+        submit_to_display.Sort();
         render.Sort();
         copy.Sort();
     }
@@ -647,6 +722,7 @@ NSDictionary *Report(const Session &s, const Phase &phase) {
         @"fill_passes": @(opt.passes),
         @"slots": @(opt.slots),
         @"max_drawables": @(opt.drawables),
+        @"display_refresh_hz": @(s.display_refresh_hz),
         @"seconds": @(phase.elapsed),
         @"warmup": @(opt.warmup),
         @"submitted_frames": @(data.submit.ms.size()),
@@ -663,9 +739,15 @@ NSDictionary *Report(const Session &s, const Phase &phase) {
         @"displayed_interval_p95_ms": @(data.intervals.Percentile(0.95)),
         @"displayed_interval_p99_ms": @(data.intervals.Percentile(0.99)),
         @"displayed_interval_max_ms": @(data.intervals.Percentile(1)),
-        @"submit_to_display_mean_ms": @(data.age.Mean()),
-        @"submit_to_display_p50_ms": @(data.age.Percentile(0.50)),
-        @"submit_to_display_p99_ms": @(data.age.Percentile(0.99)),
+        @"input_to_display_mean_ms": @(data.input_to_display.Mean()),
+        @"input_to_display_p50_ms": @(data.input_to_display.Percentile(0.50)),
+        @"input_to_display_p95_ms": @(data.input_to_display.Percentile(0.95)),
+        @"input_to_display_p99_ms": @(data.input_to_display.Percentile(0.99)),
+        @"submit_to_display_mean_ms": @(data.submit_to_display.Mean()),
+        @"submit_to_display_p50_ms": @(data.submit_to_display.Percentile(0.50)),
+        @"submit_to_display_p95_ms": @(data.submit_to_display.Percentile(0.95)),
+        @"submit_to_display_p99_ms": @(data.submit_to_display.Percentile(0.99)),
+        @"jit_sleep_mean_ms": @(phase.jit_waits ? phase.jit_sleep_ns * 1e-6 / phase.jit_waits : 0),
         @"dropped_frames": @(data.dropped),
         @"superseded_frames": @(data.superseded),
         @"nil_drawables": @(phase.nil_drawables),

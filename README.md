@@ -57,12 +57,12 @@ That happens inside macOS's window compositor (**Core Animation** / `CAMetalLaye
    - In **stock MoltenVK**, that stall hides inside `vkQueueSubmit` (`5.4-6.5 ms`).
    - In **stock Mesa KosmicKrisp**, that stall blocks `vkAcquireNextImageKHR` (`5.8-8.1 ms`).
    - In **stock `mtld3d` / DXMT / WineD3D / ANGLE / Zink**, that stall blocks `Present()` or `SwapBuffers()` (`7.9-8.8 ms`).
-   - Either way, your mouse input and rendered frame sit trapped in a queue for **8-16 ms** before scanout.
-2. **How HedgehogWSI Fixes Uncapped Presentation (`VSync OFF`):** Instead of blocking the producer on Core Animation's 3-drawable limit, HedgehogWSI's opt-in presenters let your game render freely while superseding older unshown frames, displaying only the **freshest completed frame** (`<1 ms` old) the instant macOS hands out a drawable:
-   - **MoltenVK, Mesa KosmicKrisp, Google ANGLE Metal, DXMT & `libhedgehog`:** bounded mutex/condvar **asynchronous latest-completed-frame Metal presenter** using a private texture ring and dedicated presenter thread.
+   - When the game polls input first, this wait ages the sample before the frame reaches the compositor.
+2. **Uncapped presentation (`VSync OFF`)** lets the producer keep rendering while a drawable is unavailable. Older completed frames can be superseded before presentation.
+   - **MoltenVK, Mesa KosmicKrisp, Google ANGLE Metal, DXMT & `libhedgehog`** use an **asynchronous latest-completed-frame presenter** with a private texture ring, bounded mutex/condition variable synchronization and a dedicated worker. Once the worker gets a drawable, it selects the freshest completed frame for the presentation pass.
    - **Mesa Zink WGL:** wires `wglSwapIntervalEXT(0)` cleanly into kopper `VK_PRESENT_MODE_IMMEDIATE_KHR` (and `>= 1` into `FIFO`) so Windows OpenGL x64 and 32-bit WoW64 games unlock directly onto HedgehogWSI KosmicKrisp without Mesa's legacy CPU sleep hack.
    - **`mtld3d` (DirectX 8 / 9 / 9Ex):** **zero-copy single-queue latest-frame supersession + post-`nextDrawable` late-latch** (`present.immediateLatest = true`), requiring **0 new threads, 0 new `MTLCommandQueue`s, 0 extra VRAM rings, and 0 steady-state per-frame blits**.
-3. **How HedgehogWSI Fixes VSync ON (`FIFO`):** HedgehogWSI **never breaks VSync** or silently drops `FIFO` frames. Its **Just-In-Time (JIT) Frame Pacer** (`v0.5.0`) includes a clean-room integer Bresenham fractional-refresh quantizer (exact `2,2,3,2,3` cadence on 60/144 Hz and `<1` vblank drift on 59.94/60 Hz), drift-free `min_frame_interval_ms` FPS capping, and `pipeline_compile_ns` outlier immunity (fed automatically by the Vulkan layer's `vkCreateGraphicsPipelines` / `vkCreateComputePipelines` timing hooks), cutting post-input wait by **-66.8% to -72.2%** at locked `120.0 FPS`.
+3. **VSync ON (`FIFO`)** keeps FIFO presentation unchanged. Applications can opt into the **Just-In-Time (JIT) Frame Pacer** via `hwsi_pacer_wait_before_input()` or `VK_AMD_anti_lag` input markers. It moves waiting before input sampling and preserves presentation order. The pacer supports fractional-refresh quantization, `min_frame_interval_ms` FPS capping and exclusion of pipeline compilation stalls from feedback.
 4. **Raw Mouse Input & Scheduling:** Includes capture-scoped uncoalesced macOS mouse input (`CGEvent` / `GCMouse` with scroll-wheel protection), decoupled GPU-completion slot recycling with monotonic `present_id` high-water tracking, and `QOS_CLASS_USER_INTERACTIVE` (with thread-local `EPERM` fallback latching) / `NSActivityLatencyCritical` scheduling helpers.
 
 > **100% Opt-In by Default:** Every single patch in HedgehogWSI defaults to **OFF** (`0` / `false`). Identical-binary controls with the feature disabled match stock drivers within `<0.1%`, and all VSync (`FIFO` / `SyncInterval >= 1`), `present.maxFps`, and `present.clock` modes stay strictly untouched.
@@ -71,7 +71,7 @@ That happens inside macOS's window compositor (**Core Animation** / `CAMetalLaye
 
 ## Which Backend Should I Use?
 
-Pick the row that matches your game and runtime:
+Pick the row that matches your game and runtime. The FPS gains below measure **raw submission or Present throughput**. Physical scanout follows display refresh, and the compositor can latch several frames per refresh.
 
 | Target Game / API | Runtime Environment | Recommended HedgehogWSI Path | Opt-In Switch | Headline M4 Gain |
 | --- | --- | --- | --- | --- |
@@ -92,6 +92,8 @@ Pick the row that matches your game and runtime:
 ## Verified Apple M4 Benchmarks
 
 Every chart and table below comes directly from live **Apple M4 Mac mini** hardware (10-core Apple M4 GPU, 16 GiB unified memory, GPU Family Metal 4 / Apple 9) using standalone zero-dependency benchmarks and unmodified open-source 3D Vulkan games.
+
+> **FPS and 1% lows in sections 1–4 measure producer throughput.** A completed `Present()` or `SwapBuffers()` call does not confirm a displayed frame. See [Real Gain vs. Honest Limits](#real-gain-vs-honest-limits) for measured display timestamps and the panel refresh limit.
 
 ### 1. DirectX 8 / 9 / 10 / 11 & Windows Vulkan
 
@@ -116,7 +118,7 @@ Every chart and table below comes directly from live **Apple M4 Mac mini** hardw
 | 64-bit x64 ARM64X D3D9Ex `FLIPEX` | `119.99 FPS` *(1% low `62.85`, `Present` `8.215 ms`)* | **`7,943.05 FPS`** *(1% low `274.33`, `Present` `0.104 ms`)* | **66.2x FPS**, **4.36x higher 1% low** |
 | Strict Paced Controls (`SyncInterval=1`, `maxFps=60`, `clock=60`) | - | **`60.00 FPS`** (`16.67 ms` across all 3 controls) | **Zero bypass confirmed** |
 
-#### CrossOver 26.3.0 Matrix (`1280x720`, Rosetta 2, Unmodified `/Applications/CrossOver.app`)
+#### CrossOver 26.3.0 Matrix (`1280x720`, Rosetta 2, Unmodified `CrossOver.app`)
 
 | API / Translation Path | Verified Result | Scope & Correctness |
 | --- | --- | --- |
@@ -235,7 +237,7 @@ flowchart LR
     end
 
     subgraph Apple["Apple Silicon GPU & Compositor"]
-        CA["CAMetalLayer (3-Drawable Core Animation Pool)"]
+        CA["CAMetalLayer (2 or 3 Core Animation Drawables)"]
         DISP["60 / 120 / 144 / 240+ Hz Display Scanout"]
     end
 
@@ -262,8 +264,25 @@ flowchart LR
 
 ### Real Gain vs. Honest Limits
 
-- **Why removing the `120 FPS` stall is a real gameplay win:** Even on a 60 Hz or 120 Hz monitor, rendering 500-8,594 FPS into a latest-frame ring cuts frame age at scanout from `8-16 ms` down to `<1-2 ms`, feeds 144-360 Hz displays past 120 Hz, and boosts 1% lows by **3.2x-21.9x** (including heavy GPU-bound `--fill-passes 64` scenes). Under strict `FIFO` VSync, `libhedgehog`'s pre-input JIT pacer cuts post-input wait by **-67% to -72%** without dropping a single frame.
-- **Honest physical limits:** HedgehogWSI is not shader acceleration; if an AAA workload already takes `20 ms` (`50 FPS`) purely on GPU shader work, `CAMetalLayer` is not the bottleneck. Rendering uncapped frames uses more GPU power and heat; use VSync + JIT pacing or an FPS cap when battery/thermals matter. All latency metrics are software call-timing and per-frame telemetry rather than physical photodiode measurements.
+Moving `nextDrawable` off the producer lets the event loop keep polling input. With patched MoltenVK, decoupling raised submissions from **60.01 to 1088.67 FPS**. `VK_GOOGLE_display_timing` reported **181 displayed frames at 60.00 Hz** in both runs. The decoupled run had 3085 unshown or dropped submissions.
+
+#### Displayed Scanout Timing, Queue Depth & Copy Overhead (v0.6.0)
+
+These native Metal runs used an unlocked Apple M4 on macOS 27.3.1, a 1280×720 window, a 60.00 Hz panel and two drawables. Paired values show **light / heavy** GPU load (4 / 64 passes). Both latency columns end at the same positive `MTLDrawable.presentedTime` and start at input sampling or render submission respectively.
+
+| Mode | `submit_fps` | `displayed_fps` (Hz) | `input_to_display` p50 (ms) | `submit_to_display` p50 (ms) | Copy GPU ms (duty) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `direct-vsync` | 60.4 / 60.3 | 60.00 / 60.00 | 48.79 / 48.76 | 32.21 / 32.19 | 0.000 (0.00%) |
+| `direct-vsync-paced` | 60.3 / 59.0 | 60.00 / 58.99 | 33.91 / 34.23 | 32.20 / 32.17 | 0.000 (0.00%) |
+| `async-mailbox` | 7139.4 / 523.1 | 60.00 / 60.00 | 33.20 / 40.60 | 33.08 / 38.70 | 0.099 (0.60%) / 1.487 (9.01%) |
+| `direct-immediate` | 360.7 / 313.5 | 359.99* / 313.09* | 10.21 / 10.15 | 7.51 / 7.37 | 0.000 (0.00%) |
+| `async-immediate` | 6655.2 / 515.2 | 360.12* / 355.43* | 8.44 / 15.18 | 8.31 / 13.67 | 0.105 (3.77%) / 1.561 (55.65%) |
+
+- **Display timing.** `*` Windowed immediate rates near 360 Hz measure WindowServer compositor latches. Physical scanout remains at 60.00 Hz. These are software timings, with no photodiode measurement. Light `async-mailbox` superseded 21237 frames and recorded zero drops. Metal's `presentedTime == 0.0` indicates a drop and supplies no display timestamp.
+- **Queue depth.** The `libhedgehog` default `max_drawable_count = 2` saved one vblank vs 3 in light `direct-vsync` (48.86 to 32.21 ms from submission). The worker cannot bypass Core Animation's queue after commit.
+- **GPU-bound choices.** Under heavy load, `direct-vsync-paced` and `direct-immediate` beat their async counterparts on median input latency with zero copies and 0.00 MB of private ring memory. Both async modes used 14.06 MB. Heavy `async-mailbox` held 60.00 Hz and cut the maximum event-pump gap to 4.00 ms vs 45.76 ms for paced VSync. Consider pacing or a frame cap when power and heat matter.
+
+See the [full M4 measurements and mode selection guide](benchmarks/displayed_scanout_and_copy_overhead_m4_2026-12-22.md) for p99 latency, copy costs, frame outcomes and the locked-screen control.
 
 ---
 
@@ -325,6 +344,9 @@ ANGLE_METAL_ASYNC_PRESENT=1 ./out/angle-build/macos_gles_bench --egl-dir out/ang
 ```
 
 ### 5. Standalone `libhedgehog` C11 SDK, Vulkan Latency Layer & Benchmark Suite
+
+After building, run `hedgehogwsi-bench` for Vulkan WSI and `VK_GOOGLE_display_timing` or `hedgehogwsi-metal-bench` on macOS for the five native Metal modes. Keep the window visible and the screen unlocked for [display timing comparisons](docs/BENCHMARK_METHODOLOGY.md).
+
 ```bash
 cmake --preset release
 cmake --build --preset release
@@ -345,7 +367,7 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 | --- | --- |
 | `include/hedgehogwsi/`, `src/` | **`libhedgehog`** standalone C11 SDK (`hwsi_pacer.h`, `hwsi_presenter.h`, `hwsi_input.h`) with native Metal 3 async presenter and macOS raw-input/QoS helpers. |
 | `src/layer/` | **`VK_LAYER_HEDGEHOG_macos_latency`** explicit Vulkan layer for per-stage stall attribution (`acquire` / `submit` / `present`), closed-loop pacing, and optional `VK_AMD_anti_lag` pre-input sleep. |
-| `bench/` | **`hedgehogwsi-bench`** standalone Vulkan + SDL3 WSI benchmark and confounder sweep with JSON telemetry. |
+| `bench/` | **`hedgehogwsi-bench`** for Vulkan + SDL3 WSI, display timing and JSON telemetry. **`hedgehogwsi-metal-bench`** for native Metal latency, frame outcomes, copy GPU time and private ring memory. |
 | `upstream/mtld3d/` | Opt-in zero-copy single-queue latest-frame presenter `git format-patch` for `athei/mtld3d` v0.19.1 (`19efe9c`, D3D8/D3D9/D3D9Ex on arm64 Wine) plus a reproducible macOS `PROD=1 bundle` build script. |
 | `upstream/mullion/` | MIT architecture & Apple M4 verification guide for the 5-PR `dttdrv/mullion` stack (Direct3D 10/11/12 Metal 3 & Metal 4 async presentation + NVIDIA Reflex 64-frame telemetry & pre-input pacing; zero LGPL code bundled). |
 | `upstream/dxmt/` | Audited `git format-patch` series for DXMT v0.72 (`3d8d2aa`, frozen CrossOver 26.3 ABI) and archived HEAD (`f9bff57`, superseded by `dttdrv/mullion`), plus a reproducible x64/x32 PE build script. |
@@ -370,7 +392,7 @@ HEDGEHOGWSI_LAYER_TELEMETRY="$PWD/out/layer-telemetry.json" \
 - [`upstream/angle/README.md`](upstream/angle/README.md): Google ANGLE Metal asynchronous latest-frame presenter (`OpenGL ES 3.0`), zero-`depot_tools` macOS build, and M4 benchmarks
 - [`upstream/zink/README.md`](upstream/zink/README.md): Mesa Zink WGL swap-interval patch, `x64`/`x32` cross-build, and Mach9 + KosmicKrisp M4 benchmarks
 - [`upstream/sdl3/README.md`](upstream/sdl3/README.md): SDL3 macOS mouse coalescing, `CGEvent` raw deltas, and interactive QoS patches
-- [`benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md`](benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md), [`benchmarks/third_party_games_m4_2026-12-12.md`](benchmarks/third_party_games_m4_2026-12-12.md), & [`benchmarks/apple_m4_2026-12-12.md`](benchmarks/apple_m4_2026-12-12.md): Full raw Apple M4 reports
+- [`benchmarks/displayed_scanout_and_copy_overhead_m4_2026-12-22.md`](benchmarks/displayed_scanout_and_copy_overhead_m4_2026-12-22.md), [`benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md`](benchmarks/kosmickrisp_vs_moltenvk_m4_2026-12-12.md), [`benchmarks/third_party_games_m4_2026-12-12.md`](benchmarks/third_party_games_m4_2026-12-12.md), & [`benchmarks/apple_m4_2026-12-12.md`](benchmarks/apple_m4_2026-12-12.md): Full raw Apple M4 reports
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/BENCHMARK_METHODOLOGY.md`](docs/BENCHMARK_METHODOLOGY.md), & [`docs/UPSTREAM_ROADMAP.md`](docs/UPSTREAM_ROADMAP.md)
 
 ---

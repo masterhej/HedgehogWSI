@@ -12,6 +12,8 @@ if(APPLE)
         add_test(NAME hedgehogwsi_metal_bench_options COMMAND hedgehogwsi-metal-bench
             --mode async-mailbox --width 640 --height 360 --seconds 0.5 --warmup 0
             --fill-passes 2 --slots 6 --max-drawables 2 --pixel-format rgba16f --help)
+        add_test(NAME hedgehogwsi_metal_bench_paced_options COMMAND hedgehogwsi-metal-bench
+            --mode direct-vsync-paced --max-drawables 3 --help)
         add_test(NAME hedgehogwsi_metal_bench_short_help COMMAND hedgehogwsi-metal-bench -h)
         set_tests_properties(hedgehogwsi_metal_bench_short_help PROPERTIES
             PASS_REGULAR_EXPRESSION "hedgehogwsi-metal-bench .*options")

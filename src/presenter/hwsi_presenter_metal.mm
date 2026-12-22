@@ -185,7 +185,7 @@ static void ConfigureLayer(HwsiPresenter &handle, const HwsiPresenterConfig *cfg
     layer.presentsWithTransaction = NO;
     layer.drawableSize = CGSizeMake(cfg->width, cfg->height);
     layer.displaySyncEnabled = cfg->mode == HWSI_PRESENT_MODE_MAILBOX_VSYNC ? YES : NO;
-    layer.maximumDrawableCount = cfg->max_drawable_count == 2 ? 2 : 3;
+    layer.maximumDrawableCount = cfg->max_drawable_count == 3 ? 3 : 2;
 }
 
 static void RestoreLayer(CAMetalLayer *layer, const SavedLayer &saved, bool rollback) {
@@ -479,6 +479,8 @@ static void PumpOnce(PresenterState &state) {
     if (state.ring->waitForReadyFrame(kReadyWaitNs, &generation) != HWSI_OK) {
         return;
     }
+    // Let nextDrawable pace the worker. Waiting for the previous display
+    // callback can miss WindowServer's deadline for the next refresh.
     const uint64_t started = state.telemetry ? SteadyNowNs() : 0;
     id<CAMetalDrawable> drawable = [state.layer nextDrawable];
     const uint64_t acquire_ns = state.telemetry ? ElapsedSinceNs(started) : 0;

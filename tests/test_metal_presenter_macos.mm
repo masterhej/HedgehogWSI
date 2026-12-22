@@ -145,7 +145,6 @@ static HwsiPresenterConfig MakeCfg(id<MTLDevice> device, CAMetalLayer *layer, Hw
     cfg.pixel_format = format;
     cfg.mode = mode;
     cfg.slot_count = 4;
-    cfg.max_drawable_count = 3;
     cfg.framebuffer_only_drawable = true;
     cfg.enable_presented_telemetry = true;
     return cfg;
@@ -158,7 +157,7 @@ static void TestDefaultConfig() {
     CHECK(cfg.struct_size == sizeof(cfg));
     CHECK(cfg.slot_count == 4u);
     CHECK(cfg.mode == HWSI_PRESENT_MODE_IMMEDIATE_ASYNC);
-    CHECK(cfg.max_drawable_count == 3u);
+    CHECK(cfg.max_drawable_count == 2u);
     CHECK(cfg.pixel_format == HWSI_PIXEL_FORMAT_BGRA8_UNORM);
     CHECK(cfg.framebuffer_only_drawable);
     CHECK(cfg.enable_presented_telemetry);
@@ -229,6 +228,7 @@ static void TestLayerRollback(id<MTLDevice> device, bool fail_device_restore) {
     layer.failDeviceRestore = fail_device_restore;
     layer.failNextCountChange = YES;
     auto cfg = MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
+    cfg.max_drawable_count = 3;
     HwsiPresenter *presenter = nullptr;
     CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_ERROR_INTERNAL);
     CHECK(presenter == nullptr);
@@ -323,7 +323,7 @@ static void TestFormatCreates(id<MTLDevice> device, HwsiPixelFormat format, MTLP
     CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_OK);
     CHECK(layer.pixelFormat == metal_format);
     CHECK(layer.displaySyncEnabled == YES);
-    CHECK(layer.maximumDrawableCount == 3u);
+    CHECK(layer.maximumDrawableCount == 2u);
     if (presenter) {
         const uint64_t bpp = format == HWSI_PIXEL_FORMAT_RGBA16_FLOAT ? 8u : 4u;
         HwsiPresenterStats stats{};
@@ -431,7 +431,7 @@ static void TestAcquireNotifyResizeDrain(id<MTLDevice> device) {
         return;
     }
     CHECK(layer.displaySyncEnabled == NO);
-    CHECK(layer.maximumDrawableCount == 3u);
+    CHECK(layer.maximumDrawableCount == 2u);
 
     HwsiPresenterStats stats{};
     stats.struct_size = sizeof(stats);
@@ -508,10 +508,9 @@ static HwsiResult NotifyWithDrain(HwsiPresenter *presenter, const HwsiPresenterS
     return hwsi_presenter_notify_slot_ready(presenter, slot.slot_index, slot.generation, present_id);
 }
 
-static void TestOffscreenRapidSubmissionDrain(id<MTLDevice> device) {
+static void TestOffscreenRapidSubmissionDrain(id<MTLDevice> device, HwsiPresentMode mode) {
     CAMetalLayer *layer = MakeTestLayer(device);
-    HwsiPresenterConfig cfg =
-        MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
+    HwsiPresenterConfig cfg = MakeCfg(device, layer, mode, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
     cfg.enable_presented_telemetry = false;
     HwsiPresenter *presenter = nullptr;
     CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_OK);
@@ -831,7 +830,7 @@ static void TestDrawableCountAndSyncRestore(id<MTLDevice> device) {
     presenter = nullptr;
     CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_OK);
     CHECK(layer.displaySyncEnabled == YES);
-    CHECK(layer.maximumDrawableCount == 3u);
+    CHECK(layer.maximumDrawableCount == 2u);
     hwsi_presenter_destroy(presenter);
     CHECK(layer.displaySyncEnabled == YES);
 }
@@ -861,12 +860,13 @@ int main() {
         TestShutdownDuringDrawableWait(device, true);
         TestShutdownWithPendingEvent(device);
         TestTextureReclamation(device);
-        TestPresentMode(device, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, NO, 3);
-        TestPresentMode(device, HWSI_PRESENT_MODE_MAILBOX_VSYNC, YES, 3);
+        TestPresentMode(device, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, NO, 2);
+        TestPresentMode(device, HWSI_PRESENT_MODE_MAILBOX_VSYNC, YES, 2);
         TestAllFormats(device);
         TestDrawableCountAndSyncRestore(device);
         TestAcquireNotifyResizeDrain(device);
-        TestOffscreenRapidSubmissionDrain(device);
+        TestOffscreenRapidSubmissionDrain(device, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC);
+        TestOffscreenRapidSubmissionDrain(device, HWSI_PRESENT_MODE_MAILBOX_VSYNC);
         TestRapidResizeWhilePresenting(device);
 #if defined(HWSI_METAL_PRESENTER_TESTS)
         TestResizeBeforeCommit(device);

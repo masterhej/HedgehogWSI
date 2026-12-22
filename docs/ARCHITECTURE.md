@@ -7,8 +7,34 @@ Three distinct mechanisms drive competitive macOS frame pacing and input respons
 | Mechanism | Where It Belongs | Why |
 |---|---|---|
 | **Asynchronous latest-completed-frame presentation** (decoupling `CAMetalLayer.nextDrawable` via private intermediate textures + dedicated `USER_INTERACTIVE` queue) | **Inside the Vulkan ICD** (`MoltenVK` / `Mesa KosmicKrisp`) and in **`libhedgehog` (`hwsi_presenter.h`)** for native Metal apps | Avoids Vulkan `VK_IMAGE_LAYOUT_PRESENT_SRC_KHR` proxy rewriting, binary semaphore host-signaling hacks, and Hardened Runtime / direct-linkage loader bypasses |
-| **Closed-loop pre-input VSync JIT pacing** (shifting residual acquire/submit wait *before* input sampling) | **Explicit pre-input call** via `libhedgehog` (`hwsi_pacer.h`) or `VK_AMD_anti_lag` input markers in `VK_LAYER_HEDGEHOG_macos_latency` | Only reduces click-to-photon when sleep runs *before* input polling; sleeping blindly inside `vkAcquireNextImageKHR` worsens latency for input-first games |
-| **Raw unaccelerated mouse deltas & scoped real-time QoS** | **SDL3 upstream** + **`libhedgehog` (`hwsi_input.h`)** | Vulkan has no input API; `setMouseCoalescingEnabled` and `NSActivityLatencyCritical` must be capture/focus-scoped by the app or windowing layer |
+| **Closed-loop pre-input VSync JIT pacing** (shifting residual acquire/submit wait *before* input sampling) | **Explicit pre-input call** via `libhedgehog` (`hwsi_pacer.h`) or `VK_AMD_anti_lag` input markers in `VK_LAYER_HEDGEHOG_macos_latency` | Sleeping before polling allows fresher input. Sleeping inside `vkAcquireNextImageKHR` after polling ages the input sample. |
+| **Capture-scoped mouse input and QoS** | **SDL3 upstream** + **`libhedgehog` (`hwsi_input.h`)** | The app or windowing layer owns input capture and focus, including when to restore coalescing and end `NSActivityLatencyCritical`. |
+
+## Drawable depth and latency in v0.6.0
+
+The native Metal presenter has two independent pools. `slot_count` defaults
+to four private render textures. `max_drawable_count` defaults to **2** for
+`CAMetalLayer.maximumDrawableCount` (zero selects the default, 3 is optional).
+The [M4 light-load comparison](../benchmarks/displayed_scanout_and_copy_overhead_m4_2026-12-22.md)
+showed a saving of one vblank (about 16.7 ms at 60.00 Hz) with two drawables.
+For direct VSync, median `submit_to_display` fell from 48.86 to 32.21 ms.
+For the VSync-aligned asynchronous latest-completed-frame presenter it fell
+from 49.76 to 33.08 ms.
+
+The worker owns `nextDrawable`, removing that post-input stall from the
+producer and its event loop. It picks the freshest completed texture once
+a drawable becomes available. The producer can still encounter backpressure
+if all slots are busy or the receipt queue fills. Consume receipts regularly,
+even when display telemetry is disabled.
+
+This separation reduces the time input waits before submission. With light load
+and two drawables, median `input_to_display` fell from 48.79 ms in
+`direct-vsync` to 33.20 ms in `async-mailbox`. The corresponding
+`submit_to_display` medians were 32.21 and 33.08 ms. After render commit,
+Core Animation's drawable queue still governs how long committed frames wait.
+GPU contention also lengthens the extra presentation pass. In `async-mailbox`
+the copy rose from 0.099 ms under light load to 1.487 ms under heavy load.
+Direct rendering with pre-input pacing avoids this copy and the private ring.
 
 ---
 
@@ -31,14 +57,15 @@ Reference measurements on base Apple M4 Mac mini (10-core GPU, 16 GB Unified, ma
 ### 1. Asynchronous Latest-Completed-Frame Ring (`RingState` / `hwsi_presenter`)
 - **Single drawable owner:** Exactly one presenter thread calls `[CAMetalLayer nextDrawable]`.
 - **Freshness ordering:** The presenter blocks in `nextDrawable()` **first**, and *only after obtaining a drawable* calls `claimFreshestReady()` so a frame picked before a drawable stall never ages unnecessarily.
-- **No recycling while presenting:** A slot transitions `Free → Acquired → Submitted → ReadyLatest → Presenting → Free` and is never returned to `acquireSlot()` until its presentation blit finishes.
+- **No recycling while presenting.** A displayed slot follows `Free → Acquired → Submitted → ReadyLatest → Presenting → Free`. Reuse requires completion of the GPU presentation pass. The display timestamp arrives independently.
 - **Honest retirement of superseded frames:** Whenever a newer completed frame replaces an unpresented `ReadyLatest` slot, the replaced slot immediately retires with `was_superseded = true` so `VK_KHR_present_wait` / `VK_EXT_swapchain_maintenance1` fences never deadlock.
 - **Generation-tagged resize safety:** `resize()` increments `generation`, retires stale ready frames, and causes the presenter to discard size-mismatched frames.
 - **Bounded teardown & occlusion resilience:** Every present step wraps an `@autoreleasepool`, handles `nil` drawables (`allowsNextDrawableTimeout = YES`), and enforces finite drain timeouts.
-- **Exact terminology:** Uses a short mutex + condition variable (non-blocking steady-state producer, not formally wait-free). Uncapped `displaySyncEnabled = NO` is explicitly distinguished from VSync-aligned Vulkan `MAILBOX` (`displaySyncEnabled = YES`).
-- **Accurate display timestamps:** When `MTLDrawable.presentedTime == 0.0`, the frame is recorded as `was_dropped = true` (`presented_time_ns = 0`) rather than fabricating a fake steady-clock timestamp.
+- **Synchronization.** A short mutex and condition variable support a non-blocking steady-state producer. Uncapped `IMMEDIATE` uses `displaySyncEnabled = NO`. The native VSync-aligned `async-mailbox` mode uses `YES`. The Vulkan `IMMEDIATE` patches do not advertise `MAILBOX`.
+- **Display evidence.** `MTLDrawable.presentedTime == 0.0` records `was_dropped = true` and `presented_time_ns = 0`. Superseded work has its own flag and no display timestamp. Positive timestamps in windowed immediate mode can reflect compositor latches faster than physical refresh.
 
 ### 2. Closed-Loop Pre-Input Pacer (`hwsi_pacer`)
+- Direct FIFO remains caller-owned. The asynchronous presenter leaves `VK_PRESENT_MODE_FIFO_KHR` untouched. Applications can explicitly opt into pacing before input via `hwsi_pacer_wait_before_input()` or a `VK_AMD_anti_lag` input marker without changing FIFO ordering.
 - Feedback signal: `observed_block_ms = max(acquire_wait_ms, submit_block_ms)` (crucial on MoltenVK where lazy `nextDrawable()` surfaces inside `vkQueueSubmit`!).
 - Default servo parameters: target `2.00 ms`, increase threshold `2.25 ms`, low guard `1.20 ms`, max step up `1.50 ms`, hard cap `15.00 ms`.
 - Interruptible wait: uses cancellation-aware wait / precision `mach_wait_until()` (macOS) or `clock_nanosleep()` (Linux) and reports actual `last_wake_overshoot_ns`.
@@ -46,8 +73,8 @@ Reference measurements on base Apple M4 Mac mini (10-core GPU, 16 GB Unified, ma
 - The layer tracks feedback per swapchain. Device-wide input markers use one successful target from the latest present batch, preferring FIFO. Submit and pipeline timings follow the most recent successful acquire or the sole live swapchain.
 - Acquire pacing requires both `HEDGEHOGWSI_LAYER_ACQUIRE_PACING=1` and enabled layer pacing. Only infinite-timeout acquires are eligible.
 
-### 3. Capture-Scoped Raw Input & Scoped QoS (`hwsi_input`)
+### 3. Capture-Scoped Mouse Input & QoS (`hwsi_input`)
 - The first capture requesting coalescing suppression saves the process setting and calls `[NSEvent setMouseCoalescingEnabled:NO]`. The last such capture restores it on uncapture or destruction. Call `hwsi_input_set_capture(input, false)` on focus loss.
-- `CGEvent` integer deltas (`kCGMouseEventDeltaX/Y`) are read from the app's own `NSEvent` without any `CGEventTap` (zero Accessibility / Input Monitoring permission prompts).
-- Opt-in `GCMouse` shares one serial dispatcher across inputs, checks each capture generation and guards against macOS repeated scroll-wheel callback drops (SDL issue #15286).
+- `hwsi_input_read_cgevent_delta()` reads integer `CGEvent` deltas (`kCGMouseEventDeltaX/Y`) from the app's own `NSEvent` without applying the display backing scale. It needs no `CGEventTap`, Accessibility or Input Monitoring permissions. Disabling event coalescing does not guarantee a bypass of OS pointer acceleration.
+- For hardware HID deltas that bypass OS pointer acceleration, opt into `HWSI_MOUSE_MODE_GCMOUSE`. `GCMouse` shares one serial dispatcher across inputs, checks each capture generation and guards against repeated scroll-wheel callback drops (SDL issue #15286).
 - `NSActivityLatencyCritical` is exposed only as a focus-scoped token so App Nap functions normally when backgrounded.

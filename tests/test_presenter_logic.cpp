@@ -923,6 +923,7 @@ void test_uint64_max_timeout_does_not_overflow() {
 void test_create_validation_and_exceptions() {
     HwsiPresenterConfig cfg{};
     hwsi_presenter_default_config(&cfg);
+    CHECK(cfg.max_drawable_count == 2u);
     auto *sentinel = reinterpret_cast<HwsiPresenter *>(&cfg);
     HwsiPresenter *out = sentinel;
     cfg.mode = HWSI_PRESENT_MODE_FIFO_DIRECT;

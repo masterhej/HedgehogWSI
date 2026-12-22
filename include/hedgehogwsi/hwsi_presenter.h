@@ -18,7 +18,10 @@ typedef enum HwsiPresentMode {
      * and a dedicated USER_INTERACTIVE presenter queue. */
     HWSI_PRESENT_MODE_IMMEDIATE_ASYNC = 1,
     /* Asynchronous latest-completed-frame presenter synchronized to display VSync
-     * (displaySyncEnabled = YES). */
+     * (displaySyncEnabled = YES). The worker handles CAMetalLayer.nextDrawable
+     * stalls independently of rendering so presentation can sustain full refresh
+     * rate. max_drawable_count limits Core Animation queue depth (2 recommended
+     * for lower latency). */
     HWSI_PRESENT_MODE_MAILBOX_VSYNC = 2,
     HWSI_PRESENT_MODE_MAX_ENUM = 0x7FFFFFFF
 } HwsiPresentMode;
@@ -33,7 +36,7 @@ typedef struct HwsiPresenterConfig {
     HwsiPixelFormat pixel_format;
     /* Private intermediate slot count for async modes (>= 4, default 4). */
     uint32_t slot_count;
-    /* CAMetalLayer maximumDrawableCount (2 or 3, default 3). */
+    /* CAMetalLayer maximumDrawableCount (2 or 3, zero selects the default of 2). */
     uint32_t max_drawable_count;
     HwsiPresentMode mode;
     /* Keeps CAMetalLayer.framebufferOnly = YES and uses a fullscreen triangle pass. */
