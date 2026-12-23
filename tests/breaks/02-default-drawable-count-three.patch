@@ -1,0 +1,11 @@
+# target_test: test_presenter_logic
+diff --git a/src/presenter/hwsi_ring_state.cpp b/src/presenter/hwsi_ring_state.cpp
+--- a/src/presenter/hwsi_ring_state.cpp
++++ b/src/presenter/hwsi_ring_state.cpp
+@@ -52,5 +52,5 @@ HwsiResult defaultPresenterConfig
+     out->pixel_format = HWSI_PIXEL_FORMAT_BGRA8_UNORM;
+     out->slot_count = kMinimumSlotCount;
+-    out->max_drawable_count = 2;
++    out->max_drawable_count = 3;
+     out->mode = HWSI_PRESENT_MODE_IMMEDIATE_ASYNC;
+     out->framebuffer_only_drawable = true;

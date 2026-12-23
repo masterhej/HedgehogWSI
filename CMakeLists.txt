@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HedgehogWSI VERSION 0.6.0 LANGUAGES C CXX)
+project(HedgehogWSI VERSION 0.6.1 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJC OBJCXX)
@@ -143,6 +143,8 @@ if(HWSI_BUILD_TESTS)
     add_test(NAME test_c11_headers COMMAND test_c11_headers)
 
     if(UNIX)
+        add_test(NAME test_fault_breaks_apply
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_fault_breaks.py" --check-only)
         add_test(NAME test_notproton_schema
             COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_notproton_schema.py")
         add_test(NAME test_notproton_installer

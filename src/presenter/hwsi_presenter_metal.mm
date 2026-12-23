@@ -526,6 +526,12 @@ static HwsiResult InitPresenter(HwsiPresenter &handle, const HwsiPresenterConfig
         return HWSI_ERROR_UNSUPPORTED;
     }
     state.device = (__bridge id<MTLDevice>)cfg->mtl_device;
+    const uint32_t bytes_per_pixel = cfg->pixel_format == HWSI_PIXEL_FORMAT_RGBA16_FLOAT ? 8u : 4u;
+    const auto slot_count = hedgehogwsi::chooseBudgetedSlotCount(
+        cfg->slot_count, cfg->width, cfg->height, bytes_per_pixel, state.device.recommendedMaxWorkingSetSize);
+    if (!slot_count) {
+        return HWSI_ERROR_INVALID_ARGUMENT;
+    }
     state.layer = (__bridge CAMetalLayer *)cfg->ca_metal_layer;
     state.telemetry = cfg->enable_presented_telemetry;
     state.mediaToSteadyNs = state.telemetry ? MediaToSteadyOffsetNs() : 0;
@@ -538,12 +544,11 @@ static HwsiResult InitPresenter(HwsiPresenter &handle, const HwsiPresenterConfig
     if (result != HWSI_OK) {
         return result;
     }
-    auto textures = MakeTextures(state, cfg->slot_count, cfg->width, cfg->height);
+    auto textures = MakeTextures(state, slot_count, cfg->width, cfg->height);
     if (!textures) {
         return HWSI_ERROR_OUT_OF_MEMORY;
     }
-    const uint32_t bytes_per_pixel = cfg->pixel_format == HWSI_PIXEL_FORMAT_RGBA16_FLOAT ? 8u : 4u;
-    state.ring = std::make_shared<RingState>(cfg->slot_count, cfg->width, cfg->height, std::move(textures),
+    state.ring = std::make_shared<RingState>(slot_count, cfg->width, cfg->height, std::move(textures),
                                              state.telemetry, bytes_per_pixel);
     dispatch_queue_attr_t attr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
@@ -598,7 +603,7 @@ HwsiResult hwsi_presenter_create(const HwsiPresenterConfig *cfg, HwsiPresenter *
         if (validation != HWSI_OK) {
             return validation;
         }
-        if (!cfg->mtl_device || !cfg->ca_metal_layer || !cfg->width || !cfg->height || cfg->slot_count < 4) {
+        if (!cfg->mtl_device || !cfg->ca_metal_layer || !cfg->width || !cfg->height) {
             return HWSI_ERROR_INVALID_ARGUMENT;
         }
         auto presenter = std::make_unique<HwsiPresenter>();

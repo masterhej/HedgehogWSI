@@ -1,0 +1,11 @@
+# target_test: test_presenter_logic
+diff --git a/src/presenter/hwsi_ring_state.cpp b/src/presenter/hwsi_ring_state.cpp
+--- a/src/presenter/hwsi_ring_state.cpp
++++ b/src/presenter/hwsi_ring_state.cpp
+@@ -35,5 +35,5 @@ std::uint32_t chooseBudgetedSlotCount
+         return kMinimumSlotCount;
+     }
+-    if (requested == kMinimumSlotCount || recommended_max_working_set_bytes == 0) {
++    if (requested >= kMinimumSlotCount || recommended_max_working_set_bytes == 0) {
+         return requested;
+     }

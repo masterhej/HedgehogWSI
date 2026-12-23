@@ -279,8 +279,15 @@ These native Metal runs used an unlocked Apple M4 on macOS 27.3.1, a 1280×720 w
 | `async-immediate` | 6655.2 / 515.2 | 360.12* / 355.43* | 8.44 / 15.18 | 8.31 / 13.67 | 0.105 (3.77%) / 1.561 (55.65%) |
 
 - **Display timing.** `*` Windowed immediate rates near 360 Hz measure WindowServer compositor latches. Physical scanout remains at 60.00 Hz. These are software timings, with no photodiode measurement. Light `async-mailbox` superseded 21237 frames and recorded zero drops. Metal's `presentedTime == 0.0` indicates a drop and supplies no display timestamp.
-- **Queue depth.** The `libhedgehog` default `max_drawable_count = 2` saved one vblank vs 3 in light `direct-vsync` (48.86 to 32.21 ms from submission). The worker cannot bypass Core Animation's queue after commit.
+- **Queue depth.** The `libhedgehog` default `max_drawable_count = 2` saved one vblank vs 3 in light `direct-vsync` (48.86 to 32.21 ms from submission). In **v0.6.1**, `maximumDrawableCount = 2` on decoupled immediate swapchains is rolled out consistently across `libhedgehog`, MoltenVK, Mesa KosmicKrisp, and Google ANGLE Metal. The worker cannot bypass Core Animation's queue after commit.
 - **GPU-bound choices.** Under heavy load, `direct-vsync-paced` and `direct-immediate` beat their async counterparts on median input latency with zero copies and 0.00 MB of private ring memory. Both async modes used 14.06 MB. Heavy `async-mailbox` held 60.00 Hz and cut the maximum event-pump gap to 4.00 ms vs 45.76 ms for paced VSync. Consider pacing or a frame cap when power and heat matter.
+
+#### Cross-Stack Hardening & Verification (v0.6.1)
+
+- **Working-set VRAM budgeting:** Private presentation rings across `libhedgehog`, Mesa KosmicKrisp, DXMT v0.72, and Google ANGLE Metal now clamp slot counts against `MTLDevice.recommendedMaxWorkingSetSize / 32` to protect memory headroom at 4K HDR / `RGBA16Float`.
+- **Queued-frame preservation & zero-drop bringup:** DXMT v0.72 and Google ANGLE Metal preserve queued `READY` frames across `SyncInterval` `0 -> 1` switches, color-space changes, and resizes; `hedgehogwsi-metal-bench` runs synchronous main-thread `MapWindow()` bringup (`0` dropped frames, `0` nil drawables, `8.87 ms` mean / `8.32 ms` p50 `input_to_display` on live Apple M4 under `MTL_DEBUG_LAYER=1`).
+- **Vulkan & swapchain lifecycle fixes:** MoltenVK `waitForPresent()` fixes `UINT64_MAX` timeout overflow and retired-swapchain wakeups while preserving `presentedTime == 0.0` honesty; KosmicKrisp preserves accepted `present_id` completion across retirement.
+- **Deterministic fault-injection verification (`tests/check_fault_breaks.py`):** Four minimal break patches under `tests/breaks/` verify that fabricated `presentedTime == 0.0`, reverting `d=2` to `d=3`, disabling pre-input JIT pacing, and bypassing the working-set slot budget are all caught automatically (`16/16` Apple M4 CTests, `0` Metal API/shader validation errors, `713` first-party functions at `CCN <= 15`).
 
 See the [full M4 measurements and mode selection guide](benchmarks/displayed_scanout_and_copy_overhead_m4_2026-12-22.md) for p99 latency, copy costs, frame outcomes and the locked-screen control.
 

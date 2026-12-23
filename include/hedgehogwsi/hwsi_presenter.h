@@ -34,7 +34,11 @@ typedef struct HwsiPresenterConfig {
     uint32_t width;
     uint32_t height;
     HwsiPixelFormat pixel_format;
-    /* Private intermediate slot count for async modes (>= 4, default 4). */
+    /* Private slots for async modes. 0 selects 4 (the default). Values 1..3
+     * return HWSI_ERROR_INVALID_ARGUMENT. When the device reports a nonzero
+     * working set, creation clamps requests above 4 to keep
+     * slot_count * width * height * bytes_per_pixel within
+     * recommendedMaxWorkingSetSize / 32, always retaining at least 4 slots. */
     uint32_t slot_count;
     /* CAMetalLayer maximumDrawableCount (2 or 3, zero selects the default of 2). */
     uint32_t max_drawable_count;

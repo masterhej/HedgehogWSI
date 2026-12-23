@@ -21,6 +21,7 @@
 @property(nonatomic) BOOL failNextCountChange;
 @property(nonatomic) BOOL failDeviceRestore;
 @property(nonatomic) BOOL failNextDeviceChange;
+@property(nonatomic) BOOL failCommit;
 @property(nonatomic, assign) HwsiPresenter *resizeOnChange;
 @property(nonatomic) HwsiResult nestedResult;
 @end
@@ -98,6 +99,9 @@ static RendezvousLayer *MakeRendezvousLayer(BOOL block_drawable) {
 
 #if defined(HWSI_METAL_PRESENTER_TESTS)
 void HwsiTestBeforeCommit(CAMetalLayer *layer, id<MTLCommandBuffer> buffer, std::mutex &commit_mu) {
+    if ([layer isKindOfClass:[FailingPresenterLayer class]] && ((FailingPresenterLayer *)layer).failCommit) {
+        [NSException raise:NSInternalInconsistencyException format:@"Test presentation failed"];
+    }
     if (![layer isKindOfClass:[RendezvousLayer class]]) {
         return;
     }
@@ -187,11 +191,55 @@ static void TestRejectsSmallRing(id<MTLDevice> device) {
     CAMetalLayer *layer = MakeTestLayer(device);
     HwsiPresenterConfig cfg =
         MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
-    cfg.slot_count = 2;
+    for (cfg.slot_count = 1; cfg.slot_count <= 3; ++cfg.slot_count) {
+        HwsiPresenter *presenter = nullptr;
+        CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_ERROR_INVALID_ARGUMENT);
+        CHECK(presenter == nullptr);
+        hwsi_presenter_destroy(presenter);
+    }
+}
+
+static void CheckRingAllocation(const HwsiPresenterConfig &cfg, uint32_t expected) {
     HwsiPresenter *presenter = nullptr;
-    CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_ERROR_INVALID_ARGUMENT);
-    CHECK(presenter == nullptr);
+    CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_OK);
+    if (!presenter) {
+        return;
+    }
+    HwsiPresenterStats stats{};
+    stats.struct_size = sizeof(stats);
+    CHECK(hwsi_presenter_get_stats(presenter, &stats) == HWSI_OK);
+    const uint64_t bpp = cfg.pixel_format == HWSI_PIXEL_FORMAT_RGBA16_FLOAT ? 8u : 4u;
+    CHECK(stats.ring_vram_bytes == bpp * cfg.width * cfg.height * expected);
+    HwsiPresenterSlot slot{};
+    for (uint32_t i = 0; i < expected; ++i) {
+        CHECK(hwsi_presenter_acquire_slot(presenter, 0, &slot) == HWSI_OK);
+        CHECK(slot.mtl_texture != nullptr);
+    }
+    CHECK(hwsi_presenter_acquire_slot(presenter, 0, &slot) == HWSI_TIMEOUT);
     hwsi_presenter_destroy(presenter);
+}
+
+static void TestBudgetedRing(id<MTLDevice> device) {
+    CAMetalLayer *layer = MakeTestLayer(device);
+    auto cfg = MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
+    cfg.slot_count = 0;
+    CheckRingAllocation(cfg, 4);
+
+    const uint64_t working_set = device.recommendedMaxWorkingSetSize;
+    if (!working_set) {
+        return;
+    }
+    // Use 128 MiB slots to limit the number of textures on high-memory devices.
+    cfg.width = 4096;
+    cfg.height = 4096;
+    cfg.pixel_format = HWSI_PIXEL_FORMAT_RGBA16_FLOAT;
+    const uint64_t capacity = working_set / 32 / (8ull * cfg.width * cfg.height);
+    CHECK(capacity < UINT32_MAX);
+    if (capacity < UINT32_MAX) {
+        const uint32_t expected = capacity < 4 ? 4u : static_cast<uint32_t>(capacity);
+        cfg.slot_count = expected + 1;
+        CheckRingAllocation(cfg, expected);
+    }
 }
 
 static void TestRejectedModes(id<MTLDevice> device) {
@@ -594,9 +642,10 @@ static void TestRapidResizeWhilePresenting(id<MTLDevice> device) {
         return;
     }
     constexpr uint32_t frames = 32;
+    constexpr uint64_t base = 1ull << 48;
     for (uint32_t i = 0; i < frames; ++i) {
         @autoreleasepool {
-            SubmitClearedFrame(device, presenter, i + 1);
+            SubmitClearedFrame(device, presenter, base + 17 * (i + 1));
             const uint32_t width = i % 2 == 0 ? 96 : 128;
             CHECK(hwsi_presenter_resize(presenter, width, 128) == HWSI_OK);
             CHECK(layer.drawableSize.width == width);
@@ -607,8 +656,15 @@ static void TestRapidResizeWhilePresenting(id<MTLDevice> device) {
     const auto count = hwsi_presenter_take_receipts(presenter, receipts, frames);
     CHECK(count == frames);
     CheckTimedReceipts(presenter, receipts, count);
+    bool seen[frames]{};
     for (uint32_t i = 0; i < count; ++i) {
-        CHECK(receipts[i].generation == receipts[i].present_id);
+        const auto generation = receipts[i].generation;
+        CHECK(generation >= 1 && generation <= frames);
+        if (generation >= 1 && generation <= frames) {
+            CHECK(!seen[generation - 1]);
+            seen[generation - 1] = true;
+        }
+        CHECK(receipts[i].present_id == base + 17 * generation);
     }
     HwsiPresenterStats stats{};
     stats.struct_size = sizeof(stats);
@@ -620,6 +676,61 @@ static void TestRapidResizeWhilePresenting(id<MTLDevice> device) {
 }
 
 #if defined(HWSI_METAL_PRESENTER_TESTS)
+static void TestFailedCommitReceipt(id<MTLDevice> device) {
+    FailingPresenterLayer *layer = [FailingPresenterLayer layer];
+    layer.failCommit = YES;
+    auto cfg = MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
+    HwsiPresenter *presenter = nullptr;
+    CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_OK);
+    if (!presenter) {
+        return;
+    }
+    constexpr uint64_t present_id = UINT64_MAX - 13;
+    SubmitClearedFrame(device, presenter, present_id);
+    CHECK(hwsi_presenter_drain(presenter, 2'000'000'000ull) == HWSI_OK);
+    HwsiPresentReceipt receipts[2]{};
+    CHECK(hwsi_presenter_take_receipts(presenter, receipts, 2) == 1);
+    CHECK(receipts[0].present_id == present_id);
+    CHECK(receipts[0].generation == 1);
+    CHECK(receipts[0].was_dropped && !receipts[0].was_superseded);
+    CHECK(receipts[0].presented_time_ns == 0);
+    hwsi_presenter_destroy(presenter);
+}
+
+static void TestDrawableTimeoutReceipt(id<MTLDevice> device) {
+    RendezvousLayer *layer = MakeRendezvousLayer(YES);
+    auto cfg = MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
+    HwsiPresenter *presenter = nullptr;
+    CHECK(hwsi_presenter_create(&cfg, &presenter) == HWSI_OK);
+    if (!presenter) {
+        return;
+    }
+    constexpr uint64_t present_id = 0x100000017ull;
+    SubmitClearedFrame(device, presenter, present_id);
+    CHECK(WaitForSignal(layer.entered));
+    dispatch_semaphore_signal(layer.resumeWorker);
+    CHECK(WaitForSignal(layer.leaving));
+    // The second acquisition starts only after PumpOnce has handled nil.
+    CHECK(WaitForSignal(layer.entered));
+    HwsiPresenterStats stats{};
+    stats.struct_size = sizeof(stats);
+    CHECK(hwsi_presenter_get_stats(presenter, &stats) == HWSI_OK);
+    CHECK(stats.nil_drawables == 1);
+    CHECK(hwsi_presenter_drain(presenter, 0) == HWSI_TIMEOUT);
+    HwsiPresentReceipt receipts[2]{};
+    CHECK(hwsi_presenter_take_receipts(presenter, receipts, 2) == 0);
+    // A timeout alone cannot retire a frame. Resize supersedes the pending ID.
+    CHECK(hwsi_presenter_resize(presenter, 96, 96) == HWSI_OK);
+    dispatch_semaphore_signal(layer.resumeWorker);
+    CHECK(WaitForSignal(layer.leaving));
+    CHECK(hwsi_presenter_drain(presenter, 0) == HWSI_OK);
+    const auto count = hwsi_presenter_take_receipts(presenter, receipts, 2);
+    CHECK(count == 1);
+    CheckSupersededReceipt(receipts, count, present_id, 1);
+    CHECK(!receipts[0].was_dropped);
+    hwsi_presenter_destroy(presenter);
+}
+
 static void TestResizeBeforeCommit(id<MTLDevice> device) {
     RendezvousLayer *layer = MakeRendezvousLayer(NO);
     auto cfg = MakeCfg(device, layer, HWSI_PRESENT_MODE_IMMEDIATE_ASYNC, HWSI_PIXEL_FORMAT_BGRA8_UNORM);
@@ -852,6 +963,9 @@ int main() {
             return g_fails == 0 ? 0 : 1;
         }
         TestRejectsSmallRing(device);
+        @autoreleasepool {
+            TestBudgetedRing(device);
+        }
         TestRejectedModes(device);
         TestLayerRollback(device, false);
         TestLayerRollback(device, true);
@@ -869,6 +983,8 @@ int main() {
         TestOffscreenRapidSubmissionDrain(device, HWSI_PRESENT_MODE_MAILBOX_VSYNC);
         TestRapidResizeWhilePresenting(device);
 #if defined(HWSI_METAL_PRESENTER_TESTS)
+        TestFailedCommitReceipt(device);
+        TestDrawableTimeoutReceipt(device);
         TestResizeBeforeCommit(device);
 #endif
         TestSharedEventResizeNotify(device);

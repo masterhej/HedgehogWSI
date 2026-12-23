@@ -1,6 +1,6 @@
-From 5004ee84498038d240fb07278908622990fd879f Mon Sep 17 00:00:00 2001
+From 2bacb40b272591414451a357fd57a2601c4e7144 Mon Sep 17 00:00:00 2001
 From: HedgehogWSI <noreply@hedgehogwsi.local>
-Date: Fri, 18 Dec 2026 19:05:01 -0800
+Date: Tue, 22 Dec 2026 15:42:31 -0800
 Subject: [PATCH] dxmt: add opt-in asynchronous latest-completed-frame
  presenter (v0.72 ABI)
 
@@ -11,13 +11,21 @@ zero COM/vtable layout changes).
 
 When enabled via DXMT_ASYNC_PRESENT=1 or dxgi.asyncPresent = true,
 the existing present fragment pass (sRGB, HDR PQ/scRGB/EDR metadata,
-and scaling/MetalFX) renders into a private 5-slot texture ring on the
-producer command buffer instead of stalling dxmt-encode-thread on
+and scaling/MetalFX) renders into a working-set-budgeted private texture
+ring (3-5 slots capped by recommendedMaxWorkingSetSize / 32, falling back
+cleanly to direct present if fewer than 3 slots fit) on the producer
+command buffer instead of stalling dxmt-encode-thread on
 CAMetalLayer.nextDrawable(). WaitForFinishThread publishes completed
 snapshots on GPU completion (or cancels on WMTCommandBufferStatusError)
 to a dedicated presenter thread running an independent Metal command
 queue that acquires drawables off the producer thread and blits the
 newest completed frame.
+
+Layer property changes, resizes, and SyncInterval 0 -> >=1 transitions
+flush the last queued frame with a bounded timeout (interrupting nil-
+drawable backoff) while unconditionally waiting for any already-committed
+GPU presentation to finish before mutating CAMetalLayer properties or
+issuing direct sync presents.
 
 SyncInterval >= 1, preferred_max_frame_rate > 0, DXGI_PRESENT_TEST,
 and default (opt-in disabled) execution remain strictly on the stock
@@ -28,12 +36,12 @@ synchronous presentation path.
  src/dxmt/dxmt_command_queue.hpp |   5 +-
  src/dxmt/dxmt_context.cpp       |  40 +-
  src/dxmt/dxmt_context.hpp       |  10 +-
- src/dxmt/dxmt_presenter.cpp     | 799 ++++++++++++++++++++++++++++++--
- src/dxmt/dxmt_presenter.hpp     | 145 +++++-
- 7 files changed, 1026 insertions(+), 48 deletions(-)
+ src/dxmt/dxmt_presenter.cpp     | 858 ++++++++++++++++++++++++++++++--
+ src/dxmt/dxmt_presenter.hpp     | 148 +++++-
+ 7 files changed, 1087 insertions(+), 49 deletions(-)
 
 diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
-index ae37bdb..17ec317 100644
+index ae37bdb..2250415 100644
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
 @@ -31,6 +31,15 @@ constexpr size_t kSwapchainLatency = 1;
@@ -98,7 +106,7 @@ index ae37bdb..17ec317 100644
 +        presenter->waitForPresented();
 +      }
 +    } else if (async_present_active_) {
-+      presenter->drainAndPause();
++      presenter->flushAndPause();
 +      async_present_active_ = false;
 +    }
 +
@@ -339,10 +347,10 @@ index c5810a0..59297d5 100644
    uint64_t currentSeqId() {return seq_id_;}
  
 diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
-index a1a7a74..e4a99a5 100644
+index a1a7a74..2a312d3 100644
 --- a/src/dxmt/dxmt_presenter.cpp
 +++ b/src/dxmt/dxmt_presenter.cpp
-@@ -1,13 +1,40 @@
+@@ -1,13 +1,61 @@
  
  #include <algorithm>
 +#include <chrono>
@@ -360,6 +368,27 @@ index a1a7a74..e4a99a5 100644
  
  namespace dxmt {
  
++static constexpr uint8_t
++AsyncSlotCount(uint64_t working_set, uint32_t width, uint32_t height, uint32_t texel_size) {
++  const uint64_t budget = working_set / 32;
++  const uint64_t pixels = static_cast<uint64_t>(width) * height;
++  if (!pixels || !texel_size || pixels > budget / texel_size)
++    return 0;
++
++  const uint64_t frame_bytes = pixels * texel_size;
++  const auto slots = std::min<uint64_t>(Presenter::kAsyncSlotCount, budget / frame_bytes);
++  // Keep room for a writer alongside the latest ready frame and a presentation in flight.
++  return slots >= 3 ? static_cast<uint8_t>(slots) : 0;
++}
++
++static_assert(AsyncSlotCount(8ull << 30, 3840, 2160, 4) == Presenter::kAsyncSlotCount);
++static_assert(AsyncSlotCount(8ull << 30, 3840, 2160, 8) == 4);
++static_assert(AsyncSlotCount(6ull << 30, 3840, 2160, 8) == 3);
++static_assert(AsyncSlotCount(8ull << 30, 5120, 2880, 8) == 0);
++static_assert(AsyncSlotCount(UINT64_MAX, 1u << 31, 1u << 31, 8) == 0);
++static_assert(AsyncSlotCount(UINT64_MAX, 0, 1, 4) == 0);
++static_assert(AsyncSlotCount(UINT64_MAX, 1, 1, 0) == 0);
++
 +void
 +AsyncPresentTicket::publish() {
 +  if (presenter_ && slot_index_ >= 0) {
@@ -383,7 +412,7 @@ index a1a7a74..e4a99a5 100644
  Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor) :
      device_(device),
      layer_(layer),
-@@ -20,8 +47,16 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
+@@ -20,8 +68,14 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
    layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
  }
  
@@ -393,23 +422,34 @@ index a1a7a74..e4a99a5 100644
 +
  bool
  Presenter::changeLayerProperties(WMTPixelFormat format, WMTColorSpace colorspace, unsigned width, unsigned height) {
-+  if (hasAsyncStarted()) {
-+    frame_presented_.wait(frame_requested_);
-+    drainAndPause();
-+  }
++  if (hasAsyncStarted())
++    flushAndPause();
    bool should_invalidated = colorspace_ != colorspace;
    should_invalidated |= source_format_ != format;
    source_format_ = format;
-@@ -77,11 +112,25 @@ Presenter::synchronizeLayerProperties() {
+@@ -29,6 +83,12 @@ Presenter::changeLayerProperties(WMTPixelFormat format, WMTColorSpace colorspace
+   layer_props_.drawable_height = height;
+   layer_props_.drawable_width = width;
+   colorspace_ = colorspace;
++  const auto slot_count =
++      AsyncSlotCount(device_.recommendedMaxWorkingSetSize(), width, height, MTLGetTexelSize(layer_props_.pixel_format));
++  {
++    std::unique_lock<dxmt::mutex> lock(async_mutex_);
++    async_slot_count_ = slot_count;
++  }
+   if (should_invalidated)
+     pso_valid.clear(); // defer changes
+   else
+@@ -77,11 +137,24 @@ Presenter::synchronizeLayerProperties() {
    auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_
                        : has_hdr_metadata_          ? &hdr_metadata_
                                                     : nullptr;
 +  const bool is_pq = final_colorspace == WMTColorSpaceHDR_PQ;
 +  const bool with_hdr_metadata = is_hdr && hdr_metadata != nullptr;
    if (unlikely(!pso_valid.test_and_set())) {
-     frame_presented_.wait(frame_requested_);
+-    frame_presented_.wait(frame_requested_);
 -    buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr);
-+    drainAndPause();
++    flushAndPause();
 +    buildRenderPipelineState(is_pq, with_hdr_metadata, true, true);
      layer_.setProps(layer_props_);
      layer_.setColorSpace(final_colorspace);
@@ -427,7 +467,7 @@ index a1a7a74..e4a99a5 100644
    }
  
    DXMTPresentMetadata metadata;
-@@ -108,46 +157,712 @@ Presenter::synchronizeLayerProperties() {
+@@ -108,46 +181,745 @@ Presenter::synchronizeLayerProperties() {
    return {metadata, ++frame_requested_, this};
  }
  
@@ -559,7 +599,7 @@ index a1a7a74..e4a99a5 100644
 +    if (async_stopped_) {
 +      return {};
 +    }
-+    if (async_fallback_direct_ || async_error_disabled_) {
++    if (async_fallback_direct_ || async_error_disabled_ || !async_slot_count_) {
 +      if (fallback_to_direct) {
 +        *fallback_to_direct = true;
 +      }
@@ -569,7 +609,7 @@ index a1a7a74..e4a99a5 100644
 +      return {};
 +    }
 +
-+    for (size_t i = 0; i < kAsyncSlotCount; i++) {
++    for (size_t i = 0; i < async_slot_count_; i++) {
 +      if (async_slots_[i].state == AsyncSlotState::FREE) {
 +        slot_idx = static_cast<int>(i);
 +        break;
@@ -577,7 +617,7 @@ index a1a7a74..e4a99a5 100644
 +    }
 +
 +    if (slot_idx < 0) {
-+      for (size_t i = 0; i < kAsyncSlotCount; i++) {
++      for (size_t i = 0; i < async_slot_count_; i++) {
 +        if (async_slots_[i].state == AsyncSlotState::READY && static_cast<int>(i) != latest_ready_) {
 +          slot_idx = static_cast<int>(i);
 +          break;
@@ -697,7 +737,21 @@ index a1a7a74..e4a99a5 100644
 +  std::array<WMT::Reference<WMT::Texture>, kAsyncSlotCount> textures_to_release;
 +  {
 +    std::unique_lock<dxmt::mutex> lock(async_mutex_);
++    if (!fallback_direct && present_thread_started_ && !async_paused_) {
++      // Keep this epoch live until the worker has consumed the last frame. A nil
++      // drawable leaves it READY even while the worker is idle between retries.
++      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
++      async_flush_requested_ = latest_ready_ >= 0;
++      async_cv_.notify_one();
++      while (!async_stopped_ && !async_paused_ && (latest_ready_ >= 0 || async_busy_)) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= deadline)
++          break;
++        async_idle_cv_.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
++      }
++    }
 +    async_paused_ = true;
++    async_flush_requested_ = false;
 +    if (fallback_direct && !async_stopped_) {
 +      async_fallback_direct_ = true;
 +      if (disable_async) {
@@ -711,10 +765,11 @@ index a1a7a74..e4a99a5 100644
 +        slot.state = AsyncSlotState::FREE;
 +      }
 +    }
-+    if (present_thread_started_) {
-+      async_cv_.notify_all();
-+      async_idle_cv_.wait(lock, [this]() { return !async_busy_; });
-+    }
++    async_cv_.notify_all();
++    async_idle_cv_.notify_all();
++    // Invalidating the epoch prevents new submissions. A committed buffer still
++    // owns the drawable until GPU completion, even on timeout or direct fallback.
++    async_idle_cv_.wait(lock, [this]() { return !async_commit_in_flight_; });
 +    for (size_t i = 0; i < kAsyncSlotCount; i++) {
 +      auto &slot = async_slots_[i];
 +      if (slot.state == AsyncSlotState::FREE) {
@@ -728,7 +783,10 @@ index a1a7a74..e4a99a5 100644
 +}
 +
 +void
-+Presenter::drainAndPause() {
++Presenter::flushAndPause() {
++  // CommandChunk::reset destroys PresentState after publishing or cancelling
++  // its ticket. Wait outside async_mutex_ so the finish thread can publish.
++  waitForPresented();
 +  drainAndPauseInternal(false);
 +}
 +
@@ -741,13 +799,13 @@ index a1a7a74..e4a99a5 100644
 +bool
 +Presenter::isAsyncDisabled() {
 +  std::unique_lock<dxmt::mutex> lock(async_mutex_);
-+  return async_stopped_ || async_error_disabled_;
++  return async_stopped_ || async_error_disabled_ || !async_slot_count_;
 +}
 +
 +bool
 +Presenter::resumeAsync(uint64_t wait_frame) {
 +  std::unique_lock<dxmt::mutex> lock(async_mutex_);
-+  if (async_stopped_ || async_error_disabled_) {
++  if (async_stopped_ || async_error_disabled_ || !async_slot_count_) {
 +    return false;
 +  }
 +  if (async_fallback_direct_) {
@@ -755,7 +813,7 @@ index a1a7a74..e4a99a5 100644
 +    lock.unlock();
 +    frame_presented_.wait(target_frame);
 +    lock.lock();
-+    if (async_stopped_ || async_error_disabled_) {
++    if (async_stopped_ || async_error_disabled_ || !async_slot_count_) {
 +      return false;
 +    }
 +  }
@@ -825,6 +883,7 @@ index a1a7a74..e4a99a5 100644
 +    std::unique_lock<dxmt::mutex> lock(async_mutex_);
 +    async_stopped_ = true;
 +    async_paused_ = true;
++    async_flush_requested_ = false;
 +    async_fallback_direct_ = false;
 +    async_epoch_++;
 +    latest_ready_ = -1;
@@ -835,6 +894,7 @@ index a1a7a74..e4a99a5 100644
 +    }
 +    if (present_thread_started_) {
 +      async_cv_.notify_all();
++      async_idle_cv_.notify_all();
 +#ifdef _WIN32
 +      thread_to_join = present_thread_;
 +      present_thread_ = nullptr;
@@ -963,6 +1023,7 @@ index a1a7a74..e4a99a5 100644
 +
 +  for (;;) {
 +    auto pool = WMT::MakeAutoreleasePool();
++    uint64_t epoch;
 +
 +    {
 +      std::unique_lock<dxmt::mutex> lock(async_mutex_);
@@ -977,7 +1038,10 @@ index a1a7a74..e4a99a5 100644
 +        break;
 +      }
 +
++      // A flush bypasses one retry delay. Further nil drawables still back off.
++      async_flush_requested_ = false;
 +      async_busy_ = true;
++      epoch = async_epoch_;
 +    }
 +
 +    auto drawable = layer_.nextDrawable();
@@ -990,7 +1054,7 @@ index a1a7a74..e4a99a5 100644
 +        break;
 +      }
 +      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(backoff_ms);
-+      while (!async_stopped_ && !async_paused_) {
++      while (!async_stopped_ && !async_paused_ && !async_flush_requested_ && epoch == async_epoch_) {
 +        auto now = std::chrono::steady_clock::now();
 +        if (now >= deadline) {
 +          break;
@@ -1001,7 +1065,7 @@ index a1a7a74..e4a99a5 100644
 +        }
 +        async_cv_.wait_for(lock, remaining);
 +      }
-+      backoff_ms = std::min<uint32_t>(backoff_ms * 2, 32);
++      backoff_ms = epoch == async_epoch_ ? std::min<uint32_t>(backoff_ms * 2, 32) : 4;
 +      continue;
 +    }
 +
@@ -1016,7 +1080,8 @@ index a1a7a74..e4a99a5 100644
 +
 +    {
 +      std::unique_lock<dxmt::mutex> lock(async_mutex_);
-+      if (async_stopped_ || async_paused_ || latest_ready_ < 0) {
++      // nextDrawable can outlive a timed-out flush and even a subsequent resume.
++      if (async_stopped_ || async_paused_ || epoch != async_epoch_ || latest_ready_ < 0) {
 +        continue;
 +      }
 +
@@ -1076,18 +1141,24 @@ index a1a7a74..e4a99a5 100644
 +          blit.encodeCommands(&head);
 +          blit.endEncoding();
 +
-+          cmdbuf.presentDrawable(drawable);
-+          cmdbuf.commit();
-+          cmdbuf.waitUntilCompleted();
-+          if (cmdbuf.status() == WMTCommandBufferStatusError) {
-+            if (auto err = cmdbuf.error()) {
-+              ERR("Async present command buffer error: ", err.description().getUTF8String());
++          // Serialize submission with epoch invalidation, never the GPU wait.
++          std::unique_lock<dxmt::mutex> lock(async_mutex_);
++          if (epoch == async_epoch_) {
++            cmdbuf.presentDrawable(drawable);
++            async_commit_in_flight_ = true;
++            cmdbuf.commit();
++            lock.unlock();
++            cmdbuf.waitUntilCompleted();
++            if (cmdbuf.status() == WMTCommandBufferStatusError) {
++              if (auto err = cmdbuf.error()) {
++                ERR("Async present command buffer error: ", err.description().getUTF8String());
++              } else {
++                ERR("Async present command buffer error");
++              }
++              present_failed = true;
 +            } else {
-+              ERR("Async present command buffer error");
++              presented = true;
 +            }
-+            present_failed = true;
-+          } else {
-+            presented = true;
 +          }
 +        }
 +      }
@@ -1105,9 +1176,10 @@ index a1a7a74..e4a99a5 100644
 +      if (slot_idx >= 0 && async_slots_[slot_idx].state == AsyncSlotState::PRESENTING) {
 +        async_slots_[slot_idx].state = AsyncSlotState::FREE;
 +      }
-+      if (present_failed && !async_stopped_) {
++      if (present_failed) {
 +        async_paused_ = true;
-+        async_fallback_direct_ = true;
++        async_flush_requested_ = false;
++        async_fallback_direct_ = !async_stopped_;
 +        async_error_disabled_ = true;
 +        async_epoch_++;
 +        latest_ready_ = -1;
@@ -1117,10 +1189,10 @@ index a1a7a74..e4a99a5 100644
 +          }
 +        }
 +      }
-+      if (async_paused_ || async_error_disabled_ || async_stopped_) {
++      if (epoch != async_epoch_) {
 +        for (size_t i = 0; i < kAsyncSlotCount; i++) {
 +          auto &slot = async_slots_[i];
-+          if (slot.state == AsyncSlotState::FREE) {
++          if (slot.state == AsyncSlotState::FREE && slot.epoch != async_epoch_) {
 +            textures_to_release[i] = std::move(slot.texture);
 +            slot.width = 0;
 +            slot.height = 0;
@@ -1128,6 +1200,7 @@ index a1a7a74..e4a99a5 100644
 +          }
 +        }
 +      }
++      async_commit_in_flight_ = false;
 +      async_busy_ = false;
 +      async_idle_cv_.notify_all();
 +    }
@@ -1154,7 +1227,7 @@ index a1a7a74..e4a99a5 100644
    auto pool = WMT::MakeAutoreleasePool();
  
    auto library = lib_.getLibrary();
-@@ -169,20 +884,50 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata) {
+@@ -169,20 +941,50 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata) {
  
    WMT::Reference<WMT::Error> error;
    auto vs_present_quad = library.newFunction("vs_present_quad");
@@ -1218,7 +1291,7 @@ index a1a7a74..e4a99a5 100644
  }
  
 diff --git a/src/dxmt/dxmt_presenter.hpp b/src/dxmt/dxmt_presenter.hpp
-index 30bab8a..60e68ca 100644
+index 30bab8a..d90e2f9 100644
 --- a/src/dxmt/dxmt_presenter.hpp
 +++ b/src/dxmt/dxmt_presenter.hpp
 @@ -2,9 +2,16 @@
@@ -1279,7 +1352,7 @@ index 30bab8a..60e68ca 100644
 +  );
 +
 +  void waitForPresented();
-+  void drainAndPause();
++  void flushAndPause();
 +  bool resumeAsync(uint64_t wait_frame = ~0ull);
 +  bool isAsyncActive();
 +  bool isAsyncDisabled();
@@ -1325,7 +1398,7 @@ index 30bab8a..60e68ca 100644
  
    WMT::Device device_;
    WMT::MetalLayer layer_;
-@@ -70,8 +135,84 @@ private:
+@@ -70,8 +135,87 @@ private:
    WMTEDRValue display_edr_value_{0.0, 1.0};
    WMT::Reference<WMT::RenderPipelineState> present_blit_;
    WMT::Reference<WMT::RenderPipelineState> present_scale_;
@@ -1348,8 +1421,11 @@ index 30bab8a..60e68ca 100644
 +  bool async_paused_ = true;
 +  bool async_stopped_ = false;
 +  bool async_busy_ = false;
++  bool async_flush_requested_ = false;
++  bool async_commit_in_flight_ = false;
 +  bool async_fallback_direct_ = false;
 +  bool async_error_disabled_ = false;
++  uint8_t async_slot_count_ = 0;
 +  int latest_ready_ = -1;
 +  uint64_t async_epoch_ = 0;
 +  uint64_t next_async_serial_ = 0;

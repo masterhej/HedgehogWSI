@@ -285,6 +285,8 @@ id<MTLRenderPipelineState> BuildPipeline(id<MTLDevice> device, MTLPixelFormat fo
     return pipeline;
 }
 
+void MapWindow(Session &s);
+
 void Initialize(Session &s) {
     s.device = MTLCreateSystemDefaultDevice();
     s.queue = [s.device newCommandQueue];
@@ -293,6 +295,7 @@ void Initialize(Session &s) {
     }
     OpenWindow(s);
     s.pipeline = BuildPipeline(s.device, s.opt.format->metal);
+    MapWindow(s);
     if (!s.opt.mode->async) {
         s.media_to_steady_ns = MediaToSteadyOffsetNs();
         if (s.opt.mode->paced) {
@@ -321,7 +324,7 @@ void Initialize(Session &s) {
     Check(hwsi_presenter_create(&cfg, &s.presenter), "Presenter creation");
 }
 
-void Encode(const Session &s, id<MTLCommandBuffer> buffer, id<MTLTexture> texture, float time) {
+void Encode(const Session &s, id<MTLCommandBuffer> buffer, id<MTLTexture> texture, float time, uint32_t passes) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     if (!buffer || !texture || !pass) {
         throw std::runtime_error("Missing Metal render resources");
@@ -335,7 +338,7 @@ void Encode(const Session &s, id<MTLCommandBuffer> buffer, id<MTLTexture> textur
         throw std::runtime_error("Cannot create render encoder");
     }
     [encoder setRenderPipelineState:s.pipeline];
-    for (uint32_t i = 0; i < s.opt.passes; ++i) {
+    for (uint32_t i = 0; i < passes; ++i) {
         const float phase = time + i * 0.31f;
         [encoder setFragmentBytes:&phase length:sizeof(phase) atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -439,10 +442,7 @@ void Collect(HwsiPresenter *presenter, Phase &phase) {
     }
 }
 
-uint64_t Pump(const Session &s, Phase &phase) {
-    const uint64_t now = hwsi_now_ns();
-    phase.max_gap_ns = std::max(phase.max_gap_ns, now - phase.last_pump_ns);
-    phase.last_pump_ns = now;
+uint64_t PumpEvents(const Session &s, uint64_t deadline = 0) {
     while (NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
                                               untilDate:[NSDate distantPast]
                                                  inMode:NSDefaultRunLoopMode
@@ -451,12 +451,89 @@ uint64_t Pump(const Session &s, Phase &phase) {
             throw std::runtime_error("Benchmark cancelled");
         }
         [NSApp sendEvent:event];
+        if (deadline && hwsi_now_ns() >= deadline) {
+            break;
+        }
     }
     const uint64_t input_ns = hwsi_now_ns();
     [NSApp updateWindows];
     if (!s.window.isVisible) {
         throw std::runtime_error("Benchmark window closed");
     }
+    return input_ns;
+}
+
+void PresentMappingFrame(const Session &s, id<CAMetalDrawable> drawable,
+                         std::shared_ptr<std::atomic<bool>> displayed, std::shared_ptr<std::atomic<bool>> retry) {
+    id<MTLCommandBuffer> buffer = [s.queue commandBuffer];
+    Encode(s, buffer, drawable.texture, 0, 1);
+    // An expired attempt can still confirm display, but its failure must
+    // never force a retry of a newer frame.
+    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+        const double time = presented.presentedTime;
+        if (std::isfinite(time) && time > 0.0) {
+            displayed->store(true);
+        } else {
+            retry->store(true);
+        }
+    }];
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.status != MTLCommandBufferStatusCompleted) {
+            retry->store(true);
+        }
+    }];
+    [buffer presentDrawable:drawable];
+    [buffer commit];
+    [CATransaction flush];
+}
+
+void MapWindow(Session &s) {
+    const auto displayed = std::make_shared<std::atomic<bool>>(false);
+    constexpr uint64_t slice_ns = 8'000'000ull;
+    constexpr uint64_t retry_ns = 150'000'000ull;
+    const uint64_t deadline = hwsi_now_ns() + 1'000'000'000ull;
+    @try {
+        s.layer.displaySyncEnabled = YES;
+        [CATransaction flush];
+        while (!displayed->load() && hwsi_now_ns() < deadline) {
+            const auto retry = std::make_shared<std::atomic<bool>>(false);
+            @autoreleasepool {
+                PumpEvents(s, std::min(deadline, hwsi_now_ns() + slice_ns));
+                if (displayed->load() || hwsi_now_ns() >= deadline) {
+                    break;
+                }
+                // Keep acquisition on the main thread so layer restoration cannot
+                // race nextDrawable. Its own timeout may outlast the deadline.
+                id<CAMetalDrawable> drawable = [s.layer nextDrawable];
+                if (!drawable || displayed->load() || hwsi_now_ns() >= deadline) {
+                    break;
+                }
+                PresentMappingFrame(s, drawable, displayed, retry);
+            }
+            // Release the drawable before waiting, even if feedback never arrives.
+            const uint64_t retry_at = std::min(deadline, hwsi_now_ns() + retry_ns);
+            do {
+                @autoreleasepool {
+                    const uint64_t wake = std::min(retry_at, hwsi_now_ns() + slice_ns);
+                    PumpEvents(s, wake);
+                    hwsi_sleep_until_ns(wake);
+                }
+            } while (!displayed->load() && !retry->load() && hwsi_now_ns() < retry_at);
+        }
+    } @finally {
+        s.layer.displaySyncEnabled = s.opt.mode->vsync ? YES : NO;
+        [CATransaction flush];
+    }
+    if (!displayed->load()) {
+        std::fprintf(stderr, "No display feedback during window mapping (locked or headless), continuing.\n");
+    }
+}
+
+uint64_t Pump(const Session &s, Phase &phase) {
+    const uint64_t now = hwsi_now_ns();
+    phase.max_gap_ns = std::max(phase.max_gap_ns, now - phase.last_pump_ns);
+    phase.last_pump_ns = now;
+    const uint64_t input_ns = PumpEvents(s);
     if (phase.samples->failed) {
         throw std::runtime_error("Render command buffer failed");
     }
@@ -531,7 +608,7 @@ void Draw(Session &s, Phase &phase, uint64_t input_ns) {
     }
     id<MTLCommandBuffer> buffer = [s.queue commandBuffer];
     const float time = static_cast<float>((input_ns - phase.start_ns) * 1e-9);
-    Encode(s, buffer, target.texture, time);
+    Encode(s, buffer, target.texture, time, s.opt.passes);
     auto &frame = phase.samples->frames.emplace_back();
     frame.input_ns = input_ns;
     TrackRender(buffer, phase.samples, &frame);

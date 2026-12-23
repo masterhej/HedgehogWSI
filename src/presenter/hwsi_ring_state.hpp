@@ -39,6 +39,8 @@ template <typename F> static HwsiResult hwsiGuarded(F &&operation) noexcept {
 HwsiResult defaultPresenterConfig(HwsiPresenterConfig *out);
 HwsiResult validatePresenterCreate(const HwsiPresenterConfig *cfg, HwsiPresenter **out);
 HwsiResult copyPresenterStats(const HwsiPresenterStats *snapshot, HwsiPresenterStats *out);
+std::uint32_t chooseBudgetedSlotCount(std::uint32_t requested, std::uint32_t width, std::uint32_t height,
+                                      std::uint32_t bytes_per_pixel, std::uint64_t recommended_max_working_set_bytes);
 
 struct SubmissionKey {
     std::uint32_t slot = 0;

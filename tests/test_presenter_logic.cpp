@@ -139,6 +139,37 @@ void test_slot_ownership_n4_and_n6() {
     exercise_slot_capacity(6u);
 }
 
+void test_budgeted_slot_count() {
+    using hedgehogwsi::chooseBudgetedSlotCount;
+    constexpr std::uint64_t gib = 1ull << 30;
+    CHECK(chooseBudgetedSlotCount(0, 3840, 2160, 8, 64 * gib) == 4);
+    for (std::uint32_t count = 1; count <= 3; ++count) {
+        CHECK(chooseBudgetedSlotCount(count, 3840, 2160, 8, 0) == 0);
+        HwsiPresenterConfig cfg{};
+        hwsi_presenter_default_config(&cfg);
+        cfg.slot_count = count;
+        HwsiPresenter *out = nullptr;
+        CHECK(hwsi_presenter_create(&cfg, &out) == HWSI_ERROR_INVALID_ARGUMENT);
+        CHECK(out == nullptr);
+    }
+    CHECK(chooseBudgetedSlotCount(4, 3840, 2160, 8, 1) == 4);
+    CHECK(chooseBudgetedSlotCount(8, 3840, 2160, 8, 8 * gib) == 4);
+    CHECK(chooseBudgetedSlotCount(8, 3840, 2160, 8, 64 * gib) == 8);
+    CHECK(chooseBudgetedSlotCount(8, 3840, 2160, 8, 0) == 8);
+    CHECK(chooseBudgetedSlotCount(8, 3840, 2160, 8, 31) == 4);
+    constexpr auto six_slots = 32ull * 6 * 3840 * 2160 * 8;
+    CHECK(chooseBudgetedSlotCount(8, 3840, 2160, 8, six_slots - 1) == 5);
+    CHECK(chooseBudgetedSlotCount(8, 3840, 2160, 8, six_slots) == 6);
+    CHECK(chooseBudgetedSlotCount(8, 3840, 2160, 4, six_slots) == 8);
+    CHECK(chooseBudgetedSlotCount(8, 1, 1, 1, 32ull << 32) == 8);
+    CHECK(chooseBudgetedSlotCount(0, 0, 1, 4, 0) == 0);
+    CHECK(chooseBudgetedSlotCount(4, 1, 0, 4, 0) == 0);
+    CHECK(chooseBudgetedSlotCount(8, 1, 1, 0, gib) == 0);
+    CHECK(chooseBudgetedSlotCount(0, UINT32_MAX, UINT32_MAX, 1, 0) == 4);
+    CHECK(chooseBudgetedSlotCount(0, UINT32_MAX, UINT32_MAX, 2, 0) == 0);
+    CHECK(chooseBudgetedSlotCount(8, UINT32_MAX, UINT32_MAX, 8, gib) == 0);
+}
+
 void test_rapid_superseding_has_receipts_and_no_leaks() {
     RingState ring(4u, 1280, 720);
     constexpr std::uint32_t frame_count = 48u;
@@ -258,7 +289,59 @@ SubmissionKey claim_frame(RingState &ring, std::uint64_t present_id = 0) {
     RingState::ClaimedFrame claimed{};
     CHECK(produce_frame(ring, present_id, frame));
     CHECK(ring.claimFreshestReady(claimed));
+    CHECK(claimed.present_id == present_id);
     return claimed.key;
+}
+
+void test_present_ids_across_drops_and_resize() {
+    RingState ring(4, 8, 8);
+    constexpr std::uint64_t ids[] = {7, 0x100000005ull, 0x1000000ffull, UINT64_MAX - 9, UINT64_MAX};
+    ring.finishPresenting(claim_frame(ring, ids[0]), 100, 0, 0, false);
+    const auto dropped = claim_frame(ring, ids[1]);
+    CHECK(ring.releasePresentingSlot(dropped));
+    const auto pending = claim_frame(ring, ids[2]);
+    CHECK(pending.slot == dropped.slot);
+    ring.recordPresentReceipt(dropped, 0, 0, 0, false);
+    CHECK(ring.stats().last_presented_time_ns == 100);
+
+    CHECK(ring.resize(16, 16) == 2);
+    CHECK(ring.releasePresentingSlot(pending));
+    ring.recordPresentReceipt(pending, 150, 0, 0, false);
+    ring.finishPresenting(claim_frame(ring, ids[3]), 0, 0, 0, true);
+    ring.finishPresenting(claim_frame(ring, ids[4]), 200, 0, 0, false);
+
+    HwsiPresentReceipt receipts[6]{};
+    CHECK(ring.takeReceipts(receipts, 6) == 5);
+    constexpr std::uint64_t times[] = {100, 0, 0, 0, 200};
+    for (std::size_t i = 0; i < 5; ++i) {
+        CHECK(receipts[i].present_id == ids[i]);
+        CHECK(i == 0 || receipts[i].present_id > receipts[i - 1].present_id);
+        CHECK(receipts[i].generation == (i < 3 ? 1u : 2u));
+        CHECK(receipts[i].was_dropped == (i == 1 || i == 3));
+        CHECK(receipts[i].was_superseded == (i == 2));
+        CHECK(receipts[i].presented_time_ns == times[i]);
+    }
+    CHECK(ring.stats().frames_dropped == 2);
+    CHECK(ring.stats().frames_presented == 2);
+    CHECK(ring.stats().displayed_interval_count == 0);
+    CHECK(ring.drain(0) == HWSI_OK);
+}
+
+void test_dropped_id_still_supersedes_older_completions() {
+    RingState ring(4, 8, 8);
+    ring.finishPresenting(claim_frame(ring, 90), 0, 0, 0, false);
+    AcquiredFrame older{};
+    CHECK(produce_frame(ring, 89, older));
+    CHECK(ring.waitForReadyFrame(0) == HWSI_TIMEOUT);
+    CHECK(ring.resize(8, 8) == 2);
+    ring.finishPresenting(claim_frame(ring, 89), 100, 0, 0, false);
+    HwsiPresentReceipt receipts[3]{};
+    CHECK(ring.takeReceipts(receipts, 3) == 3);
+    CHECK(receipts[0].present_id == 90 && receipts[0].was_dropped);
+    CHECK(receipts[1].present_id == 89 && receipts[1].was_superseded);
+    CHECK(receipts[1].generation == 1 && receipts[1].presented_time_ns == 0);
+    CHECK(receipts[2].present_id == 89 && receipts[2].generation == 2);
+    CHECK(receipts[2].presented_time_ns == 100);
 }
 
 void test_display_intervals() {
@@ -1346,9 +1429,12 @@ void test_multithreaded_producer_presenter_stress() {
 
 int main() {
     test_slot_ownership_n4_and_n6();
+    test_budgeted_slot_count();
     test_rapid_superseding_has_receipts_and_no_leaks();
     test_resize_generation_invalidation();
     test_nil_drawable_and_present_receipt_accuracy();
+    test_present_ids_across_drops_and_resize();
+    test_dropped_id_still_supersedes_older_completions();
     test_display_intervals();
     test_gpu_callback_orders();
     test_early_feedback_across_resize();

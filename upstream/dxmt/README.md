@@ -39,8 +39,10 @@ latest-completed-frame presenter:
    before presentation. The patch changes the destination of that pass, not its
    visual processing semantics.
 2. For an eligible `SyncInterval == 0` present, the present pass renders into a
-   bounded **5-slot private Metal texture ring** instead of calling
-   `CAMetalLayer.nextDrawable()` on DXMT's producer/encoding path.
+   working-set-budgeted **3–5 slot private Metal texture ring** (capped by
+   `recommendedMaxWorkingSetSize / 32` using existing `winemetal.dll` exports,
+   falling back to direct presentation if fewer than 3 slots fit) instead of
+   calling `CAMetalLayer.nextDrawable()` on DXMT's producer/encoding path.
 3. Completion is explicit and GPU-driven. `WaitForFinishThread` publishes the
    slot only after its producer command buffer completes successfully, and
    cancels the slot on `WMTCommandBufferStatusError`. Monotonic serials prevent
@@ -54,10 +56,14 @@ latest-completed-frame presenter:
    superseded and its slot becomes reusable. When every slot is busy, the
    asynchronous encode for that frame is skipped rather than moving the Core
    Animation drawable wait back onto the producer thread.
-6. Resize, layer-property changes, synchronous/asynchronous mode transitions,
-   and teardown use strict barriers: in-flight asynchronous work is drained or
-   epoch-invalidated, the presenter thread is paused or joined as appropriate,
-   and the GPU is idle before the layer or swapchain is mutated or destroyed.
+6. Resize, layer-property changes, synchronous/asynchronous mode transitions
+   (`SyncInterval` `0 -> >=1`), and teardown use strict barriers: queued frames
+   are flushed with a bounded timeout before layer reconfiguration or sync
+   hand-off (preventing last-frame loss on pause without deadlocking occluded
+   windows), while any already-committed GPU presentation is waited on
+   unconditionally before mutating `CAMetalLayer` or issuing direct presents.
+   (`CAMetalLayer.maximumDrawableCount` remains controlled by CrossOver's
+   built-in `winemetal.so` to preserve 100% ABI compatibility.)
 7. Allocation, pipeline, command-buffer, or presenter-thread creation failures
    conservatively fall back to the stock synchronous path where a correct
    synchronous present is still possible, or disable asynchronous presentation

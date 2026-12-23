@@ -102,8 +102,10 @@ destruction and residency removal outside Metal completion callbacks.
 
 ## Limits and verification
 
-- The pin allows three swapchain images. The presenter requests all three,
-  allocates them up front, and permits one copy in flight. Memory allocation
+- The pin allows three swapchain images. The presenter allocates all three
+  private offscreen images up front, sets `CAMetalLayer.maximumDrawableCount = 2`
+  only while decoupled `IMMEDIATE` presentation is active (keeping stock FIFO
+  and non-decoupled layer counts untouched), and permits one copy in flight. Memory allocation
   failures surface legal `VK_ERROR_OUT_OF_DEVICE_MEMORY` instead of silently
   falling back. Acquisition can still block when all images are busy. Finite
   acquisition timeouts are capped at `INT64_MAX / 2` nanoseconds while

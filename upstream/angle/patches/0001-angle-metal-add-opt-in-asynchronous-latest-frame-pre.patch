@@ -1,6 +1,6 @@
-From 9c87c590c1be72a627578b3836a7d25ed8f2513c Mon Sep 17 00:00:00 2001
+From 573321e52eac84ad684a2590c859cd6ba2df8530 Mon Sep 17 00:00:00 2001
 From: HedgehogWSI <noreply@hedgehogwsi.local>
-Date: Sat, 19 Dec 2026 00:45:19 -0800
+Date: Tue, 22 Dec 2026 16:42:58 -0800
 Subject: [PATCH] angle,metal: add opt-in asynchronous latest-frame presenter
 
 Add an opt-in asynchronous latest-completed-frame Metal presenter for
@@ -9,31 +9,34 @@ eglSwapInterval is 0.
 
 When disabled (default) or when eglSwapInterval >= 1 (VSync), WindowSurfaceMtl
 uses the stock synchronous CAMetalLayer presentation path untouched. When
-enabled for uncapped presentation, rendering targets a 5-slot private
-MTLTexture ring (MTLStorageModeShared on unified-memory Apple Silicon so
-glReadPixels works without CPU-access validation errors) and a dedicated
-background thread acquires CAMetalDrawables and blits the latest GPU-completed
-frame on its own MTLCommandQueue.
+enabled for uncapped presentation, rendering targets a working-set-budgeted
+offscreen MTLTexture ring (3-5 slots capped by recommendedMaxWorkingSetSize / 32,
+falling back cleanly to direct presentation below 3 slots; MTLStorageModeShared
+on unified-memory Apple Silicon so glReadPixels works cleanly), sets
+CAMetalLayer.maximumDrawableCount = 2 (saving and restoring prior drawable count
+and allowsNextDrawableTimeout across 0 -> >=1 transitions, fallback, and teardown),
+and flushes the last queued frame with a bounded timeout on swapInterval 0 -> >=1
+transitions while invalidating stale-dimension buffers on resize and destroy.
 ---
- .../renderer/metal/AsyncPresenterMtl.h        |  75 +++
- .../renderer/metal/AsyncPresenterMtl.mm       | 612 ++++++++++++++++++
+ .../renderer/metal/AsyncPresenterMtl.h        |  83 ++
+ .../renderer/metal/AsyncPresenterMtl.mm       | 732 ++++++++++++++++++
  src/libANGLE/renderer/metal/ContextMtl.h      |   2 +
  src/libANGLE/renderer/metal/ContextMtl.mm     |  18 +
- src/libANGLE/renderer/metal/SurfaceMtl.h      |   6 +
- src/libANGLE/renderer/metal/SurfaceMtl.mm     | 108 +++-
+ src/libANGLE/renderer/metal/SurfaceMtl.h      |  18 +-
+ src/libANGLE/renderer/metal/SurfaceMtl.mm     | 228 +++++-
  src/libANGLE/renderer/metal/metal_backend.gni |   2 +
  .../renderer/metal/mtl_command_buffer.h       |   1 +
  .../renderer/metal/mtl_command_buffer.mm      |  11 +
- 9 files changed, 822 insertions(+), 13 deletions(-)
+ 9 files changed, 1073 insertions(+), 22 deletions(-)
  create mode 100644 src/libANGLE/renderer/metal/AsyncPresenterMtl.h
  create mode 100644 src/libANGLE/renderer/metal/AsyncPresenterMtl.mm
 
 diff --git a/src/libANGLE/renderer/metal/AsyncPresenterMtl.h b/src/libANGLE/renderer/metal/AsyncPresenterMtl.h
 new file mode 100644
-index 0000000..7f13d06
+index 0000000..0a43645
 --- /dev/null
 +++ b/src/libANGLE/renderer/metal/AsyncPresenterMtl.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,83 @@
 +//
 +// Copyright (c) 2026 HedgehogWSI Contributors
 +// SPDX-License-Identifier: MIT
@@ -69,30 +72,38 @@ index 0000000..7f13d06
 +namespace mtl
 +{
 +
++struct Format;
++
 +// Decouples GL rendering from CAMetalLayer nextDrawable acquisition when
 +// ANGLE_METAL_ASYNC_PRESENT=1 and eglSwapInterval == 0 on macOS.
-+// Uses a bounded mutex/condvar ring of private MTLTextures so the render
-+// thread never stalls on Core Animation's 3-drawable pool while VSync
-+// (swapInterval >= 1) remains untouched on the synchronous stock path.
++// The render thread uses a bounded ring of offscreen textures while the
++// presenter waits for Core Animation's drawable pool.
 +class AsyncPresenterMtl final : angle::NonCopyable
 +{
 +  public:
++    enum class DrainMode
++    {
++        Flush,
++        Discard,
++    };
++
 +    static bool IsEnabled();
 +
 +    AsyncPresenterMtl(id<MTLDevice> device, CAMetalLayer *layer);
 +    ~AsyncPresenterMtl();
 +
-+    bool ensureConfigured(uint32_t width, uint32_t height, MTLPixelFormat pixelFormat);
++    bool ensureConfigured(uint32_t width, uint32_t height, const Format &format);
 +    bool acquireSlot(uint32_t *slotOut, angle::ObjCPtr<id<MTLTexture>> *textureOut);
 +    void cancelAcquiredSlot(uint32_t slotIndex);
 +    void submitSlot(const gl::Context *context, ContextMtl *contextMtl, uint32_t slotIndex);
 +
-+    void pauseAndDrain();
-+    void shutdown();
++    // A timeout leaves the presenter paused, but the worker may still be using the layer.
++    [[nodiscard]] bool pauseAndDrain(DrainMode mode);
 +
 +  private:
 +    struct State;
 +
++    void shutdown();
 +    static void PresenterThreadMain(std::shared_ptr<State> state);
 +    static void OnRenderCompleted(const std::shared_ptr<State> &state,
 +                                  uint32_t slotIndex,
@@ -111,10 +122,10 @@ index 0000000..7f13d06
 +#endif  // LIBANGLE_RENDERER_METAL_ASYNCPRESENTERMTL_H_
 diff --git a/src/libANGLE/renderer/metal/AsyncPresenterMtl.mm b/src/libANGLE/renderer/metal/AsyncPresenterMtl.mm
 new file mode 100644
-index 0000000..9f2ea84
+index 0000000..1f3dacb
 --- /dev/null
 +++ b/src/libANGLE/renderer/metal/AsyncPresenterMtl.mm
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,732 @@
 +//
 +// Copyright (c) 2026 HedgehogWSI Contributors
 +// SPDX-License-Identifier: MIT
@@ -135,10 +146,14 @@ index 0000000..9f2ea84
 +#include <condition_variable>
 +#include <cstdlib>
 +#include <cstring>
++#include <limits>
 +#include <mutex>
++#include <utility>
 +
++#include "libANGLE/renderer/Format.h"
 +#include "libANGLE/renderer/metal/ContextMtl.h"
 +#include "libANGLE/renderer/metal/mtl_common.h"
++#include "libANGLE/renderer/metal/mtl_format_utils.h"
 +
 +namespace rx
 +{
@@ -148,10 +163,41 @@ index 0000000..9f2ea84
 +namespace
 +{
 +
-+constexpr uint32_t kAsyncSlotCount         = 5;
-+constexpr uint32_t kInitialRetryBackoffMs  = 8;
-+constexpr uint32_t kMaxRetryBackoffMs      = 64;
-+constexpr uint32_t kDrainTimeoutSeconds    = 2;
++// Allow one texture each for rendering, the latest ready frame and presentation.
++constexpr uint32_t kMinAsyncSlotCount     = 3;
++constexpr uint32_t kMaxAsyncSlotCount     = 5;
++constexpr uint32_t kInitialRetryBackoffMs = 8;
++constexpr uint32_t kMaxRetryBackoffMs     = 64;
++constexpr uint32_t kDrainTimeoutSeconds   = 2;
++
++constexpr uint32_t ComputeSlotCount(uint32_t width,
++                                    uint32_t height,
++                                    uint64_t pixelBytes,
++                                    uint64_t workingSet)
++{
++    const uint64_t pixels = static_cast<uint64_t>(width) * height;
++    if (pixels == 0 || pixelBytes == 0 ||
++        pixels > std::numeric_limits<uint64_t>::max() / pixelBytes)
++    {
++        return 0;
++    }
++
++    const uint64_t slotBytes = pixels * pixelBytes;
++    const uint64_t budget    = workingSet / 32;
++    const uint64_t count     = std::min<uint64_t>(budget / slotBytes, kMaxAsyncSlotCount);
++    return count >= kMinAsyncSlotCount ? static_cast<uint32_t>(count) : 0;
++}
++
++static_assert(ComputeSlotCount(3840, 2160, 4, 6ull << 30) == 5);
++static_assert(ComputeSlotCount(5120, 2880, 4, 8ull << 30) == 4);
++static_assert(ComputeSlotCount(5120, 2880, 4, 6ull << 30) == 3);
++static_assert(ComputeSlotCount(5120, 2880, 4, 4ull << 30) == 0);
++static_assert(ComputeSlotCount(1, 1, 4, 3 * 4 * 32) == 3);
++static_assert(ComputeSlotCount(1, 1, 4, 3 * 4 * 32 - 1) == 0);
++static_assert(ComputeSlotCount(1, 1, 4, 0) == 0);
++static_assert(ComputeSlotCount(0, 1, 4, UINT64_MAX) == 0);
++static_assert(ComputeSlotCount(1, 1, 0, UINT64_MAX) == 0);
++static_assert(ComputeSlotCount(1u << 31, 1u << 31, 4, UINT64_MAX) == 0);
 +
 +enum class SlotState : uint8_t
 +{
@@ -170,6 +216,7 @@ index 0000000..9f2ea84
 +    uint64_t seq        = 0;
 +};
 +
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
 +bool ParseBoolEnv(const char *name)
 +{
 +    const char *val = std::getenv(name);
@@ -181,6 +228,7 @@ index 0000000..9f2ea84
 +           std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "yes") == 0 ||
 +           std::strcmp(val, "on") == 0;
 +}
++#endif
 +
 +angle::ObjCPtr<id<MTLTexture>> CreateSlotTexture(id<MTLDevice> device,
 +                                                 uint32_t width,
@@ -198,6 +246,10 @@ index 0000000..9f2ea84
 +                                                               width:width
 +                                                              height:height
 +                                                           mipmapped:NO];
++        if (!desc)
++        {
++            return nil;
++        }
 +        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 +#if TARGET_OS_OSX
 +        desc.storageMode = device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
@@ -221,7 +273,8 @@ index 0000000..9f2ea84
 +    angle::ObjCPtr<CAMetalLayer> layer;
 +    angle::ObjCPtr<id<MTLCommandQueue>> presentQueue;
 +
-+    std::array<Slot, kAsyncSlotCount> slots;
++    std::array<Slot, kMaxAsyncSlotCount> slots;
++    uint32_t slotCount          = 0;
 +    uint32_t nextSearchIdx      = 0;
 +    int readySlot               = -1;
 +    uint64_t generation         = 1;
@@ -236,8 +289,35 @@ index 0000000..9f2ea84
 +    uint32_t inFlightBlits   = 0;
 +    uint32_t retryBackoffMs  = kInitialRetryBackoffMs;
 +    bool paused              = true;
++    bool flushing            = false;
 +    bool presentingDrawable  = false;
 +    bool shutdown            = false;
++
++    bool idle() const
++    {
++        return readySlot < 0 && !presentingDrawable && inFlightRenders == 0 && inFlightBlits == 0;
++    }
++
++    bool waitForIdle(std::unique_lock<std::mutex> &lock)
++    {
++        presentCv.notify_one();
++        return drainCv.wait_for(lock, std::chrono::seconds(kDrainTimeoutSeconds),
++                                [this]() { return idle(); });
++    }
++
++    void pause()
++    {
++        paused   = true;
++        flushing = false;
++        ++generation;
++        if (readySlot >= 0)
++        {
++            slots[readySlot].state = SlotState::Free;
++            readySlot              = -1;
++        }
++        freeCv.notify_all();
++        presentCv.notify_all();
++    }
 +};
 +
 +bool AsyncPresenterMtl::IsEnabled()
@@ -282,11 +362,9 @@ index 0000000..9f2ea84
 +    shutdown();
 +}
 +
-+bool AsyncPresenterMtl::ensureConfigured(uint32_t width,
-+                                         uint32_t height,
-+                                         MTLPixelFormat pixelFormat)
++bool AsyncPresenterMtl::ensureConfigured(uint32_t width, uint32_t height, const Format &format)
 +{
-+    if (!mState || width == 0 || height == 0 || pixelFormat == MTLPixelFormatInvalid)
++    if (!mState || width == 0 || height == 0 || !format.valid())
 +    {
 +        return false;
 +    }
@@ -298,13 +376,18 @@ index 0000000..9f2ea84
 +            return false;
 +        }
 +        if (!mState->paused && mState->width == width && mState->height == height &&
-+            mState->pixelFormat == pixelFormat)
++            mState->pixelFormat == format.metalFormat)
 +        {
 +            return true;
 +        }
 +    }
 +
-+    pauseAndDrain();
++    // A timed-out worker or completion still owns its slot. Never reuse the ring
++    // until all callbacks from the previous configuration have returned.
++    if (!pauseAndDrain(DrainMode::Discard))
++    {
++        return false;
++    }
 +
 +    ANGLE_MTL_OBJC_SCOPE
 +    {
@@ -313,25 +396,27 @@ index 0000000..9f2ea84
 +        {
 +            return false;
 +        }
-+        bool sizeOrFormatChanged = (mState->width != width || mState->height != height ||
-+                                    mState->pixelFormat != pixelFormat);
-+        if (sizeOrFormatChanged)
++
++        uint64_t workingSet = 0;
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
++        if (@available(macOS 10.12, macCatalyst 16.0, *))
 +        {
-+            for (Slot &slot : mState->slots)
-+            {
-+                slot.texture.reset();
-+                slot.state      = SlotState::Free;
-+                slot.generation = 0;
-+                slot.seq        = 0;
-+            }
-+            mState->readySlot      = -1;
-+            mState->width          = width;
-+            mState->height         = height;
-+            mState->pixelFormat    = pixelFormat;
-+            mState->retryBackoffMs = kInitialRetryBackoffMs;
++            workingSet = [mState->device.get() recommendedMaxWorkingSetSize];
 +        }
-+        mState->paused = false;
-+        mState->presentCv.notify_all();
++#endif
++        mState->slotCount =
++            ComputeSlotCount(width, height, format.actualAngleFormat().pixelBytes, workingSet);
++        if (mState->slotCount == 0)
++        {
++            return false;
++        }
++
++        mState->nextSearchIdx  = 0;
++        mState->width          = width;
++        mState->height         = height;
++        mState->pixelFormat    = format.metalFormat;
++        mState->retryBackoffMs = kInitialRetryBackoffMs;
++        mState->paused         = false;
 +    }
 +    return true;
 +}
@@ -353,12 +438,12 @@ index 0000000..9f2ea84
 +    {
 +        std::unique_lock<std::mutex> lock(mState->mutex);
 +        auto findFree = [&]() -> int {
-+            for (uint32_t offset = 0; offset < kAsyncSlotCount; ++offset)
++            for (uint32_t offset = 0; offset < mState->slotCount; ++offset)
 +            {
-+                uint32_t idx = (mState->nextSearchIdx + offset) % kAsyncSlotCount;
++                uint32_t idx = (mState->nextSearchIdx + offset) % mState->slotCount;
 +                if (mState->slots[idx].state == SlotState::Free)
 +                {
-+                    mState->nextSearchIdx = (idx + 1) % kAsyncSlotCount;
++                    mState->nextSearchIdx = (idx + 1) % mState->slotCount;
 +                    return static_cast<int>(idx);
 +                }
 +            }
@@ -410,11 +495,15 @@ index 0000000..9f2ea84
 +
 +void AsyncPresenterMtl::cancelAcquiredSlot(uint32_t slotIndex)
 +{
-+    if (!mState || slotIndex >= kAsyncSlotCount)
++    if (!mState)
 +    {
 +        return;
 +    }
 +    std::lock_guard<std::mutex> lock(mState->mutex);
++    if (slotIndex >= mState->slotCount)
++    {
++        return;
++    }
 +    Slot &slot = mState->slots[slotIndex];
 +    if (slot.state == SlotState::Acquired)
 +    {
@@ -427,7 +516,7 @@ index 0000000..9f2ea84
 +                                   ContextMtl *contextMtl,
 +                                   uint32_t slotIndex)
 +{
-+    if (!mState || !contextMtl || slotIndex >= kAsyncSlotCount)
++    if (!mState || !contextMtl)
 +    {
 +        return;
 +    }
@@ -436,24 +525,31 @@ index 0000000..9f2ea84
 +    uint64_t seq        = 0;
 +    {
 +        std::lock_guard<std::mutex> lock(mState->mutex);
-+        Slot &slot = mState->slots[slotIndex];
-+        if (slot.state != SlotState::Acquired)
++        if (slotIndex >= mState->slotCount)
 +        {
 +            return;
 +        }
-+        slot.state = SlotState::Rendering;
-+        seq        = mState->nextSeq++;
-+        slot.seq   = seq;
-+        generation = slot.generation;
++        Slot &slot = mState->slots[slotIndex];
++        if (mState->shutdown || slot.state != SlotState::Acquired ||
++            slot.generation != mState->generation)
++        {
++            return;
++        }
++        // A swap interval change can pause the worker while this slot is still being drawn.
++        mState->paused = false;
++        slot.state     = SlotState::Rendering;
++        seq            = mState->nextSeq++;
++        slot.seq       = seq;
++        generation     = slot.generation;
 +        mState->inFlightRenders++;
 +    }
 +
 +    std::shared_ptr<State> stateCopy = mState;
 +    bool attached                    = contextMtl->flushForAsyncPresent(
 +        context, ^(id<MTLCommandBuffer> completed) {
-+            ANGLE_MTL_OBJC_SCOPE
++            @autoreleasepool
 +            {
-+                bool ok = (completed.status != MTLCommandBufferStatusError);
++                bool ok = completed.status == MTLCommandBufferStatusCompleted;
 +                AsyncPresenterMtl::OnRenderCompleted(stateCopy, slotIndex, generation, seq, ok);
 +            }
 +        });
@@ -501,12 +597,14 @@ index 0000000..9f2ea84
 +
 +void AsyncPresenterMtl::OnBlitCompleted(const std::shared_ptr<State> &state, uint32_t slotIndex)
 +{
++    // Completion releases the source texture. It says nothing about scanout, and a
++    // drawable with presentedTime == 0.0 has no confirmed presentation timestamp.
 +    std::lock_guard<std::mutex> lock(state->mutex);
 +    if (state->inFlightBlits > 0)
 +    {
 +        state->inFlightBlits--;
 +    }
-+    if (slotIndex < kAsyncSlotCount && state->slots[slotIndex].state == SlotState::Presenting)
++    if (slotIndex < state->slotCount && state->slots[slotIndex].state == SlotState::Presenting)
 +    {
 +        state->slots[slotIndex].state = SlotState::Free;
 +    }
@@ -514,28 +612,52 @@ index 0000000..9f2ea84
 +    state->drainCv.notify_all();
 +}
 +
-+void AsyncPresenterMtl::pauseAndDrain()
++bool AsyncPresenterMtl::pauseAndDrain(DrainMode mode)
 +{
 +    if (!mState)
 +    {
-+        return;
++        return true;
 +    }
 +    std::unique_lock<std::mutex> lock(mState->mutex);
-+    mState->paused = true;
-+    mState->generation++;
-+    if (mState->readySlot >= 0)
++    if (mode == DrainMode::Flush && mState->paused && mState->idle())
 +    {
-+        mState->slots[mState->readySlot].state = SlotState::Free;
-+        mState->readySlot                      = -1;
++        return true;
 +    }
-+    mState->freeCv.notify_all();
-+    mState->presentCv.notify_all();
 +
-+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kDrainTimeoutSeconds);
-+    mState->drainCv.wait_until(lock, deadline, [&]() {
-+        return !mState->presentingDrawable && mState->inFlightRenders == 0 &&
-+               mState->inFlightBlits == 0;
-+    });
++    // The surface has stopped submitting. Keep this generation live through render
++    // completion on a flush. Resize invalidates it immediately.
++    if (mode == DrainMode::Discard)
++    {
++        mState->pause();
++    }
++    else if (!mState->paused)
++    {
++        mState->flushing = true;
++    }
++    const bool drained = mState->waitForIdle(lock);
++    if (!mState->paused)
++    {
++        mState->pause();
++    }
++
++    // Release the ring on fallback as well as resize. Command buffers and the worker
++    // retain their own texture references if a drain timed out.
++    for (Slot &slot : mState->slots)
++    {
++        if (slot.state == SlotState::Acquired)
++        {
++            if (mode == DrainMode::Flush)
++            {
++                // The surface still owns this frame. Only its eventual submission may
++                // resume the worker, never a late callback from the previous generation.
++                slot.generation = mState->generation;
++                continue;
++            }
++            slot.state = SlotState::Free;
++        }
++        slot.texture.reset();
++    }
++    return drained;
 +}
 +
 +void AsyncPresenterMtl::shutdown()
@@ -548,15 +670,8 @@ index 0000000..9f2ea84
 +    {
 +        std::lock_guard<std::mutex> lock(mState->mutex);
 +        mState->shutdown = true;
-+        mState->paused   = true;
-+        mState->generation++;
-+        if (mState->readySlot >= 0)
-+        {
-+            mState->slots[mState->readySlot].state = SlotState::Free;
-+            mState->readySlot                      = -1;
-+        }
-+        mState->freeCv.notify_all();
-+        mState->presentCv.notify_all();
++        mState->pause();
++        mState->drainCv.notify_all();
 +    }
 +
 +    if (mThread.joinable())
@@ -567,11 +682,7 @@ index 0000000..9f2ea84
 +    ANGLE_MTL_OBJC_SCOPE
 +    {
 +        std::unique_lock<std::mutex> lock(mState->mutex);
-+        auto deadline =
-+            std::chrono::steady_clock::now() + std::chrono::seconds(kDrainTimeoutSeconds);
-+        mState->drainCv.wait_until(lock, deadline, [&]() {
-+            return mState->inFlightRenders == 0 && mState->inFlightBlits == 0;
-+        });
++        mState->waitForIdle(lock);
 +
 +        for (Slot &slot : mState->slots)
 +        {
@@ -590,7 +701,7 @@ index 0000000..9f2ea84
 +
 +    for (;;)
 +    {
-+        ANGLE_MTL_OBJC_SCOPE
++        @autoreleasepool
 +        {
 +            int slotIdx       = -1;
 +            uint64_t slotGen  = 0;
@@ -633,6 +744,15 @@ index 0000000..9f2ea84
 +            {
 +                std::unique_lock<std::mutex> lock(state->mutex);
 +                state->presentingDrawable = false;
++                if (state->flushing && slotGen == state->generation)
++                {
++                    // An occluded layer already timed out once. Drop any newer ready
++                    // frame too and prevent late renders from starting another wait.
++                    state->slots[slotIdx].state = SlotState::Free;
++                    state->pause();
++                    state->drainCv.notify_all();
++                    continue;
++                }
 +                if (!state->shutdown && !state->paused && slotGen == state->generation &&
 +                    state->readySlot < 0)
 +                {
@@ -648,8 +768,10 @@ index 0000000..9f2ea84
 +
 +                uint32_t waitMs       = state->retryBackoffMs;
 +                state->retryBackoffMs = std::min(state->retryBackoffMs * 2u, kMaxRetryBackoffMs);
-+                state->presentCv.wait_for(lock, std::chrono::milliseconds(waitMs),
-+                                          [&]() { return state->shutdown || state->paused; });
++                state->presentCv.wait_for(lock, std::chrono::milliseconds(waitMs), [&]() {
++                    return state->shutdown || state->paused || state->flushing ||
++                           slotGen != state->generation;
++                });
 +                continue;
 +            }
 +
@@ -704,6 +826,15 @@ index 0000000..9f2ea84
 +
 +            {
 +                std::lock_guard<std::mutex> lock(state->mutex);
++                // nextDrawable may have outlived a resize, shutdown or flush deadline.
++                if (state->paused || slotGen != state->generation)
++                {
++                    state->slots[slotIdx].state = SlotState::Free;
++                    state->presentingDrawable   = false;
++                    state->freeCv.notify_all();
++                    state->drainCv.notify_all();
++                    continue;
++                }
 +                state->retryBackoffMs     = kInitialRetryBackoffMs;
 +                state->inFlightBlits++;
 +                state->presentingDrawable = false;
@@ -713,7 +844,7 @@ index 0000000..9f2ea84
 +            std::shared_ptr<State> stateCopy = state;
 +            uint32_t capturedSlot            = static_cast<uint32_t>(slotIdx);
 +            [blitCmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-+                ANGLE_MTL_OBJC_SCOPE
++                @autoreleasepool
 +                {
 +                    (void)completed;
 +                    AsyncPresenterMtl::OnBlitCompleted(stateCopy, capturedSlot);
@@ -770,13 +901,15 @@ index 5d46555..457022a 100644
  {
      flushCommandBuffer(mtl::WaitUntilFinished);
 diff --git a/src/libANGLE/renderer/metal/SurfaceMtl.h b/src/libANGLE/renderer/metal/SurfaceMtl.h
-index 980ebbe..eec6fae 100644
+index 980ebbe..5fc8f47 100644
 --- a/src/libANGLE/renderer/metal/SurfaceMtl.h
 +++ b/src/libANGLE/renderer/metal/SurfaceMtl.h
-@@ -12,8 +12,11 @@
+@@ -12,8 +12,13 @@
  #import <QuartzCore/CALayer.h>
  #import <QuartzCore/CAMetalLayer.h>
  
++#include <TargetConditionals.h>
++
 +#include <memory>
 +
  #include "libANGLE/renderer/FramebufferImpl.h"
@@ -785,24 +918,49 @@ index 980ebbe..eec6fae 100644
  #include "libANGLE/renderer/metal/RenderTargetMtl.h"
  #include "libANGLE/renderer/metal/mtl_format_utils.h"
  #include "libANGLE/renderer/metal/mtl_resources.h"
-@@ -170,6 +173,9 @@ class WindowSurfaceMtl : public SurfaceMtl
+@@ -162,14 +167,25 @@ class WindowSurfaceMtl : public SurfaceMtl
+     angle::Result swapImpl(const gl::Context *context);
+     angle::Result obtainNextDrawable(const gl::Context *context);
+     angle::Result ensureCompanionTexturesSizeCorrect(const gl::Context *context);
++    void applySwapInterval();
++    void setAsyncLayerActive(bool active);
++    void destroyAsyncPresenter();
+ 
+     CGSize calcExpectedDrawableSize() const;
+     // Check if metal layer has been resized.
+-    bool checkIfLayerResized(const gl::Context *context);
++    angle::Result checkIfLayerResized(const gl::Context *context);
+ 
      angle::ObjCPtr<CAMetalLayer> mMetalLayer = nil;
      CALayer *mLayer;
      angle::ObjCPtr<id<CAMetalDrawable>> mCurrentDrawable = nil;
 +    std::unique_ptr<mtl::AsyncPresenterMtl> mAsyncPresenter;
-+    int mCurrentAsyncSlot = -1;
-+    EGLint mSwapInterval  = 1;
++    int mCurrentAsyncSlot     = -1;
++    EGLint mSwapInterval      = 1;
++    bool mSwapIntervalPending = false;
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
++    NSUInteger mSavedMaximumDrawableCount = 0;
++    bool mRestoreNoDrawableTimeout        = false;
++#endif
  
      // Cache last known drawable size that is used by GL context. Can be used to detect resize
      // event. We don't use mMetalLayer.drawableSize directly since it might be changed internally by
 diff --git a/src/libANGLE/renderer/metal/SurfaceMtl.mm b/src/libANGLE/renderer/metal/SurfaceMtl.mm
-index ce671ec..feb8c85 100644
+index ce671ec..a7f19da 100644
 --- a/src/libANGLE/renderer/metal/SurfaceMtl.mm
 +++ b/src/libANGLE/renderer/metal/SurfaceMtl.mm
-@@ -410,6 +410,17 @@ WindowSurfaceMtl::~WindowSurfaceMtl() {}
+@@ -406,10 +406,34 @@ WindowSurfaceMtl::WindowSurfaceMtl(DisplayMtl *display,
+     mCurrentKnownDrawableSize = CGSizeMake(0, 0);
+ }
  
- void WindowSurfaceMtl::destroy(const egl::ThreadSafeDisplay *display)
- {
+-WindowSurfaceMtl::~WindowSurfaceMtl() {}
++WindowSurfaceMtl::~WindowSurfaceMtl()
++{
++    destroyAsyncPresenter();
++}
++
++void WindowSurfaceMtl::destroyAsyncPresenter()
++{
 +    if (mAsyncPresenter)
 +    {
 +        if (mCurrentAsyncSlot >= 0)
@@ -810,32 +968,104 @@ index ce671ec..feb8c85 100644
 +            mAsyncPresenter->cancelAcquiredSlot(static_cast<uint32_t>(mCurrentAsyncSlot));
 +            mCurrentAsyncSlot = -1;
 +        }
-+        mAsyncPresenter->shutdown();
 +        mAsyncPresenter.reset();
++        // The worker has joined, even if the last drain timed out.
++        setAsyncLayerActive(false);
++        if (mSwapIntervalPending)
++        {
++            applySwapInterval();
++        }
 +    }
++}
+ 
+ void WindowSurfaceMtl::destroy(const egl::ThreadSafeDisplay *display)
+ {
++    destroyAsyncPresenter();
 +
      SurfaceMtl::destroy(display);
  
      mCurrentDrawable = nil;
-@@ -478,8 +489,16 @@ egl::Error WindowSurfaceMtl::swap(const gl::Context *context, SurfaceSwapFeedbac
+@@ -476,10 +500,78 @@ egl::Error WindowSurfaceMtl::swap(const gl::Context *context, SurfaceSwapFeedbac
+     return egl::NoError();
+ }
  
++void WindowSurfaceMtl::setAsyncLayerActive(bool active)
++{
++#if TARGET_OS_OSX || TARGET_OS_MACCATALYST
++    if (!mMetalLayer)
++    {
++        return;
++    }
++
++    // CAMetalLayer supports two or three drawables. Zero means we have no override.
++    if (active && mSavedMaximumDrawableCount == 0)
++    {
++        mSavedMaximumDrawableCount             = mMetalLayer.get().maximumDrawableCount;
++        mMetalLayer.get().maximumDrawableCount = 2;
++
++        // A client-supplied layer may disable timeouts. Keep nextDrawable bounded so
++        // shutdown can join the worker even when the window is occluded.
++        if (!mMetalLayer.get().allowsNextDrawableTimeout)
++        {
++            mRestoreNoDrawableTimeout                   = true;
++            mMetalLayer.get().allowsNextDrawableTimeout = YES;
++        }
++    }
++    else if (!active && mSavedMaximumDrawableCount != 0)
++    {
++        mMetalLayer.get().maximumDrawableCount = mSavedMaximumDrawableCount;
++        mSavedMaximumDrawableCount             = 0;
++    }
++    if (!active && mCurrentAsyncSlot < 0 && mRestoreNoDrawableTimeout)
++    {
++        mMetalLayer.get().allowsNextDrawableTimeout = NO;
++        mRestoreNoDrawableTimeout                   = false;
++    }
++#else
++    (void)active;
++#endif
++}
++
  void WindowSurfaceMtl::setSwapInterval(const egl::ThreadSafeDisplay *display, EGLint interval)
- {
++{
 +    mSwapInterval = interval;
++    applySwapInterval();
++}
++
++void WindowSurfaceMtl::applySwapInterval()
+ {
  #if TARGET_OS_OSX || TARGET_OS_MACCATALYST
 -    mMetalLayer.get().displaySyncEnabled = interval != 0;
-+    if (mMetalLayer)
++    if (!mMetalLayer)
 +    {
-+        mMetalLayer.get().displaySyncEnabled = interval != 0;
++        return;
 +    }
-+    if (interval != 0 && mAsyncPresenter && mCurrentAsyncSlot < 0)
++    if (mAsyncPresenter && (mSwapInterval != 0 || mSwapIntervalPending))
 +    {
-+        mAsyncPresenter->pauseAndDrain();
++        // Flush older submissions now. swapImpl will drain any frame still being drawn.
++        if (!mAsyncPresenter->pauseAndDrain(mtl::AsyncPresenterMtl::DrainMode::Flush))
++        {
++            // Keep nextDrawable bounded and defer all layer writes until idle or join.
++            mSwapIntervalPending = true;
++            return;
++        }
++        setAsyncLayerActive(false);
 +    }
++    else if (mSavedMaximumDrawableCount != 0)
++    {
++        // Repeated interval zero while the presenter owns the layer.
++        return;
++    }
++    if (mSwapInterval == 0 && mCurrentAsyncSlot >= 0)
++    {
++        setAsyncLayerActive(true);
++    }
++    mMetalLayer.get().displaySyncEnabled = mSwapInterval != 0;
++    mSwapIntervalPending                 = false;
  #endif
  }
  
-@@ -531,7 +550,7 @@ void WindowSurfaceMtl::detachFromFramebuffer(gl::Framebuffer *framebuffer)
+@@ -531,7 +623,7 @@ void WindowSurfaceMtl::detachFromFramebuffer(gl::Framebuffer *framebuffer)
  
  angle::Result WindowSurfaceMtl::ensureCurrentDrawableObtained(const gl::Context *context)
  {
@@ -844,37 +1074,72 @@ index ce671ec..feb8c85 100644
      {
          ANGLE_TRY(obtainNextDrawable(context));
      }
-@@ -609,6 +628,10 @@ bool WindowSurfaceMtl::checkIfLayerResized(const gl::Context *context)
+@@ -577,14 +669,22 @@ CGSize WindowSurfaceMtl::calcExpectedDrawableSize() const
+     return expectedDrawableSize;
+ }
+ 
+-bool WindowSurfaceMtl::checkIfLayerResized(const gl::Context *context)
++angle::Result WindowSurfaceMtl::checkIfLayerResized(const gl::Context *context)
+ {
++    ContextMtl *contextMtl = mtl::GetImpl(context);
++    auto discardFrames     = [this]() {
++        return !mAsyncPresenter || mSwapInterval != 0 ||
++               mAsyncPresenter->pauseAndDrain(mtl::AsyncPresenterMtl::DrainMode::Discard);
++    };
++    bool scaleChanged = false;
+     if (mMetalLayer.get() != mLayer)
+     {
+         if (mMetalLayer.get().contentsScale != mLayer.contentsScale)
+         {
+             // Parent layer's content scale has changed, update Metal layer's scale factor.
++            ANGLE_CHECK(contextMtl, discardFrames(), gl::err::kInternalError, GL_INVALID_OPERATION);
+             mMetalLayer.get().contentsScale = mLayer.contentsScale;
++            scaleChanged                    = true;
+         }
+ #if !TARGET_OS_OSX && !TARGET_OS_MACCATALYST
+         // Only macOS supports autoresizing mask. Thus, the metal layer has to be manually
+@@ -609,13 +709,14 @@ bool WindowSurfaceMtl::checkIfLayerResized(const gl::Context *context)
          mCurrentKnownDrawableSize.width != expectedDrawableSize.width ||
          mCurrentKnownDrawableSize.height != expectedDrawableSize.height)
      {
-+        if (mAsyncPresenter)
-+        {
-+            mAsyncPresenter->pauseAndDrain();
-+        }
++        ANGLE_CHECK(contextMtl, scaleChanged || discardFrames(), gl::err::kInternalError,
++                    GL_INVALID_OPERATION);
          // Resize the internal drawable texture.
          mMetalLayer.get().drawableSize = mCurrentKnownDrawableSize = expectedDrawableSize;
+-
+-        return true;
++        contextMtl->onBackbufferResized(context, this);
+     }
  
-@@ -631,27 +654,59 @@ angle::Result WindowSurfaceMtl::obtainNextDrawable(const gl::Context *context)
-             contextMtl->onBackbufferResized(context, this);
-         }
+-    return false;
++    return angle::Result::Continue;
+ }
  
--        mCurrentDrawable = [mMetalLayer nextDrawable];
--        if (!mCurrentDrawable)
-+        id<MTLTexture> targetTexture = nil;
-+        const bool wantAsync = mtl::AsyncPresenterMtl::IsEnabled() && mSwapInterval == 0 &&
-+                               mCurrentKnownDrawableSize.width >= 1.0 &&
-+                               mCurrentKnownDrawableSize.height >= 1.0;
-+
-+        angle::ObjCPtr<id<MTLTexture>> asyncTexture;
-+        if (wantAsync)
+ angle::Result WindowSurfaceMtl::obtainNextDrawable(const gl::Context *context)
+@@ -625,33 +726,90 @@ angle::Result WindowSurfaceMtl::obtainNextDrawable(const gl::Context *context)
+         ContextMtl *contextMtl = mtl::GetImpl(context);
+         ANGLE_CHECK(contextMtl, mMetalLayer, gl::err::kInternalError, GL_INVALID_OPERATION);
+ 
+-        // Check if layer was resized
+-        if (checkIfLayerResized(context))
++        if (mSwapIntervalPending)
          {
--            // The GPU might be taking too long finishing its rendering to the previous frame.
--            // Try again, indefinitely wait until the previous frame render finishes.
--            // TODO: this may wait forever here
--            mMetalLayer.get().allowsNextDrawableTimeout = NO;
--            mCurrentDrawable                            = [mMetalLayer nextDrawable];
--            mMetalLayer.get().allowsNextDrawableTimeout = YES;
+-            contextMtl->onBackbufferResized(context, this);
++            applySwapInterval();
++            ANGLE_CHECK(contextMtl, !mSwapIntervalPending, gl::err::kInternalError,
++                        GL_INVALID_OPERATION);
++        }
++        ANGLE_TRY(checkIfLayerResized(context));
++
++        id<MTLTexture> targetTexture = nil;
++        const bool wantAsync         = mtl::AsyncPresenterMtl::IsEnabled() && mSwapInterval == 0;
++        const auto maxTextureSize    = wantAsync ? contextMtl->getNativeCaps().max2DTextureSize : 0;
++        angle::ObjCPtr<id<MTLTexture>> asyncTexture;
++        if (wantAsync && mCurrentKnownDrawableSize.width >= 1.0 &&
++            mCurrentKnownDrawableSize.height >= 1.0 &&
++            mCurrentKnownDrawableSize.width <= maxTextureSize &&
++            mCurrentKnownDrawableSize.height <= maxTextureSize)
++        {
 +            if (!mAsyncPresenter)
 +            {
 +                mAsyncPresenter = std::make_unique<mtl::AsyncPresenterMtl>(
@@ -883,22 +1148,52 @@ index ce671ec..feb8c85 100644
 +            uint32_t width     = static_cast<uint32_t>(mCurrentKnownDrawableSize.width);
 +            uint32_t height    = static_cast<uint32_t>(mCurrentKnownDrawableSize.height);
 +            uint32_t slotIndex = 0;
-+            if (mAsyncPresenter->ensureConfigured(width, height, mColorFormat.metalFormat) &&
++            if (mAsyncPresenter->ensureConfigured(width, height, mColorFormat) &&
 +                mAsyncPresenter->acquireSlot(&slotIndex, &asyncTexture))
 +            {
 +                mCurrentAsyncSlot = static_cast<int>(slotIndex);
 +                targetTexture     = asyncTexture.get();
++                setAsyncLayerActive(true);
 +            }
-+        }
-+        else if (mAsyncPresenter)
-+        {
-+            mAsyncPresenter->pauseAndDrain();
-+        }
-+
+         }
+ 
+-        mCurrentDrawable = [mMetalLayer nextDrawable];
+-        if (!mCurrentDrawable)
 +        if (!targetTexture)
-+        {
+         {
+-            // The GPU might be taking too long finishing its rendering to the previous frame.
+-            // Try again, indefinitely wait until the previous frame render finishes.
+-            // TODO: this may wait forever here
+-            mMetalLayer.get().allowsNextDrawableTimeout = NO;
+-            mCurrentDrawable                            = [mMetalLayer nextDrawable];
+-            mMetalLayer.get().allowsNextDrawableTimeout = YES;
++            if (wantAsync && mAsyncPresenter)
++            {
++                // Drain older frames before direct presentation on allocation failure.
++                const bool drained =
++                    mAsyncPresenter->pauseAndDrain(mtl::AsyncPresenterMtl::DrainMode::Flush);
++                ANGLE_CHECK(contextMtl, drained, gl::err::kInternalError, GL_INVALID_OPERATION);
++                setAsyncLayerActive(false);
++            }
++
++            // A memory or size fallback must not turn an occluded window into an
++            // unbounded wait. Preserve the stock retry policy for synchronous surfaces.
++            const bool forceTimeout = wantAsync && !mMetalLayer.get().allowsNextDrawableTimeout;
++            if (forceTimeout)
++            {
++                mMetalLayer.get().allowsNextDrawableTimeout = YES;
++            }
 +            mCurrentDrawable = [mMetalLayer nextDrawable];
-+            if (!mCurrentDrawable)
++            if (forceTimeout)
++            {
++                mMetalLayer.get().allowsNextDrawableTimeout = NO;
++            }
++            if (wantAsync)
++            {
++                ANGLE_CHECK(contextMtl, mCurrentDrawable, gl::err::kInternalError,
++                            GL_INVALID_OPERATION);
++            }
++            else if (!mCurrentDrawable)
 +            {
 +                // The GPU might be taking too long finishing its rendering to the previous frame.
 +                // Try again, indefinitely wait until the previous frame render finishes.
@@ -925,12 +1220,13 @@ index ce671ec..feb8c85 100644
          }
          mColorTextureInitialized = false;
  
-@@ -667,7 +722,34 @@ angle::Result WindowSurfaceMtl::obtainNextDrawable(const gl::Context *context)
+@@ -667,7 +825,30 @@ angle::Result WindowSurfaceMtl::obtainNextDrawable(const gl::Context *context)
  
  angle::Result WindowSurfaceMtl::swapImpl(const gl::Context *context)
  {
 -    if (mCurrentDrawable)
-+    if (mCurrentAsyncSlot >= 0)
++    const bool swappingAsync = mCurrentAsyncSlot >= 0;
++    if (swappingAsync)
 +    {
 +        ASSERT(mColorTexture);
 +        ASSERT(mAsyncPresenter);
@@ -951,16 +1247,23 @@ index ce671ec..feb8c85 100644
 +        StartFrameCapture(contextMtl);
 +
 +        mColorTexture->set(nil);
-+
-+        if (mSwapInterval != 0)
-+        {
-+            mAsyncPresenter->pauseAndDrain();
-+        }
 +    }
 +    else if (mCurrentDrawable)
      {
          ASSERT(mColorTexture);
  
+@@ -687,6 +868,11 @@ angle::Result WindowSurfaceMtl::swapImpl(const gl::Context *context)
+         mColorTexture->set(nil);
+         mCurrentDrawable = nil;
+     }
++    // An empty swap can also be the first opportunity to finish a timed-out transition.
++    if (mSwapIntervalPending || (swappingAsync && mSwapInterval != 0))
++    {
++        applySwapInterval();
++    }
+     // Robust resource init: should initialize stencil zero and depth to 1.0 after swap.
+     if (mDepthTexture || mStencilTexture)
+     {
 diff --git a/src/libANGLE/renderer/metal/metal_backend.gni b/src/libANGLE/renderer/metal/metal_backend.gni
 index d8ab289..e3e2621 100644
 --- a/src/libANGLE/renderer/metal/metal_backend.gni

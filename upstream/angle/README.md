@@ -23,17 +23,25 @@ Patch: [`patches/0001-angle-metal-add-opt-in-asynchronous-latest-frame-pre.patch
   whenever `eglSwapInterval >= 1` (VSync ON), `WindowSurfaceMtl` executes the
   stock synchronous `CAMetalLayer` path untouched with zero extra threads or
   textures.
-- **Bounded 5-slot private texture ring (`AsyncPresenterMtl`):** When enabled
-  and `mSwapInterval == 0`, GL rendering targets a 5-slot ring of private
-  `MTLTexture`s (`MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead`,
-  using `MTLStorageModeShared` on unified-memory Apple Silicon so `glReadPixels`
-  works natively without CPU-access validation errors, and `MTLStorageModeManaged`
-  on discrete Mac GPUs).
+- **Working-set-budgeted private texture ring (`AsyncPresenterMtl`) + 2-drawable
+  layer depth:** When enabled and `mSwapInterval == 0`, GL rendering targets a
+  3–5 slot ring of private `MTLTexture`s sized to stay within
+  `recommendedMaxWorkingSetSize / 32` (falling back cleanly to direct
+  presentation if fewer than 3 slots fit; `MTLStorageModeShared` on
+  unified-memory Apple Silicon so `glReadPixels` works natively without
+  CPU-access validation errors, and `MTLStorageModeManaged` on discrete Mac
+  GPUs). While active, `WindowSurfaceMtl` saves the layer's prior
+  `maximumDrawableCount` (and `allowsNextDrawableTimeout`) and sets
+  `maximumDrawableCount = 2` for lower scanout queue depth, restoring both on
+  `eglSwapInterval(>=1)`, fallback, or teardown.
 - **Completion-driven latest-frame publication:** `ContextMtl::flushForAsyncPresent()`
   attaches an `MTLCommandBuffer` completion handler before commit. Only
-  GPU-completed frames (`status != MTLCommandBufferStatusError`) are published
+  GPU-completed frames (`status == MTLCommandBufferStatusCompleted`) are published
   as `READY_LATEST`, superseding older unpresented slots immediately back to
-  `FREE`.
+  `FREE`. On `eglSwapInterval` `0 -> >=1` transitions, `pauseAndDrain(Flush)`
+  preserves and flushes the last queued (and mid-frame acquired) frame with a
+  bounded wait before restoring synchronous layer settings, while resize and
+  teardown invalidate stale-dimension buffers cleanly.
 - **Dedicated `angle-metal-presenter` thread & independent `MTLCommandQueue`:**
   Calls `[CAMetalLayer nextDrawable]` off the GL render thread (with 8 ms to
   64 ms exponential backoff when occluded/minimized), checks drawable dimensions

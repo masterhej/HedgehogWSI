@@ -19,7 +19,29 @@ std::chrono::nanoseconds bounded_ns(std::uint64_t timeout_ns) {
     return std::chrono::nanoseconds(std::min(timeout_ns, kMaxWaitNs));
 }
 
+bool validSlotRequest(std::uint32_t requested) {
+    return requested == 0 || requested >= kMinimumSlotCount;
+}
+
 } // namespace
+
+std::uint32_t chooseBudgetedSlotCount(std::uint32_t requested, std::uint32_t width, std::uint32_t height,
+                                      std::uint32_t bytes_per_pixel, std::uint64_t recommended_max_working_set_bytes) {
+    const std::uint64_t pixels = std::uint64_t{width} * height;
+    if (!validSlotRequest(requested) || !pixels || !bytes_per_pixel || pixels > UINT64_MAX / bytes_per_pixel) {
+        return 0;
+    }
+    if (requested == 0) {
+        return kMinimumSlotCount;
+    }
+    if (requested == kMinimumSlotCount || recommended_max_working_set_bytes == 0) {
+        return requested;
+    }
+    const auto frame_bytes = pixels * bytes_per_pixel;
+    const auto budget = recommended_max_working_set_bytes / 32;
+    const auto slots = std::min<std::uint64_t>(requested, budget / frame_bytes);
+    return std::max(kMinimumSlotCount, static_cast<std::uint32_t>(slots));
+}
 
 HwsiResult defaultPresenterConfig(HwsiPresenterConfig *out) {
     if (!out) {
@@ -52,7 +74,7 @@ HwsiResult validatePresenterCreate(const HwsiPresenterConfig *cfg, HwsiPresenter
         return HWSI_ERROR_UNSUPPORTED;
     case HWSI_PRESENT_MODE_IMMEDIATE_ASYNC:
     case HWSI_PRESENT_MODE_MAILBOX_VSYNC:
-        return HWSI_OK;
+        return validSlotRequest(cfg->slot_count) ? HWSI_OK : HWSI_ERROR_INVALID_ARGUMENT;
     default:
         return HWSI_ERROR_INVALID_ARGUMENT;
     }

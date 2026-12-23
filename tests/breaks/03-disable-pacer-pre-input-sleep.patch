@@ -1,0 +1,12 @@
+# target_test: test_pacer
+diff --git a/src/pacer/hwsi_pacer.cpp b/src/pacer/hwsi_pacer.cpp
+--- a/src/pacer/hwsi_pacer.cpp
++++ b/src/pacer/hwsi_pacer.cpp
+@@ -657,6 +657,6 @@ HwsiResult hwsi_pacer_wait_before_input
+     const std::uint64_t deadline_ns = saturating_add_u64(start_ns, delay_ns);
+
+-    const bool should_wait = delay_ns != 0u;
++    const bool should_wait = false;
+     if (should_wait) {
+         const std::uint64_t remaining_ns = deadline_ns - start_ns;
+         if (remaining_ns > kPrecisionTailNs) {
