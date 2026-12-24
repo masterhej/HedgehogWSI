@@ -246,11 +246,21 @@ static void destroy_ctx(VkCtx &c) {
     c = VkCtx{};
 }
 
+static uint32_t choose_image_count(const VkSurfaceCapabilitiesKHR &caps,
+                                   uint32_t force_image_count) {
+    if (force_image_count > 0) return force_image_count;
+    uint32_t cnt = caps.minImageCount;
+    if (cnt < 3 && (caps.maxImageCount == 0 || caps.maxImageCount >= 3)) cnt = 3;
+    if (caps.maxImageCount > 0 && cnt > caps.maxImageCount) cnt = caps.maxImageCount;
+    return cnt;
+}
+
 static VkResult create_sc(VkCtx &c, VkPresentModeKHR mode, VkFormat fmt,
                           VkSwapchainCreateFlagsKHR flags, VkImageUsageFlags usage,
                           VkSwapchainKHR old_sc, VkSwapchainKHR *out_sc,
                           std::vector<VkImage> *out_imgs,
-                          VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                          VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                          uint32_t force_image_count = 0) {
     VkSurfaceCapabilitiesKHR caps{};
     VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c.phys, c.surf, &caps);
     if (r != VK_SUCCESS) return r;
@@ -262,9 +272,7 @@ static VkResult create_sc(VkCtx &c, VkPresentModeKHR mode, VkFormat fmt,
         ext.width = (uint32_t)(pw > 0 ? pw : 640);
         ext.height = (uint32_t)(ph > 0 ? ph : 360);
     }
-    uint32_t cnt = caps.minImageCount;
-    if (cnt < 3 && (caps.maxImageCount == 0 || caps.maxImageCount >= 3)) cnt = 3;
-    if (caps.maxImageCount > 0 && cnt > caps.maxImageCount) cnt = caps.maxImageCount;
+    uint32_t cnt = choose_image_count(caps, force_image_count);
 
     const VkFormat mutable_fmts[2] = {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM};
     VkImageFormatListCreateInfo fmt_list{
@@ -649,6 +657,63 @@ static bool test_ten_bit_format(VkCtx &c) {
     return true;
 }
 
+static bool is_kosmickrisp_driver(VkCtx &c) {
+    VkPhysicalDeviceDriverProperties drv{};
+    drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &drv;
+    vkGetPhysicalDeviceProperties2(c.phys, &props2);
+    return std::strstr(drv.driverName, "KosmicKrisp") != nullptr;
+}
+
+static bool test_two_image_immediate(VkCtx &c) {
+    const bool strict_two = is_kosmickrisp_driver(c);
+    VkSwapchainKHR sc = VK_NULL_HANDLE;
+    std::vector<VkImage> imgs;
+    uint64_t pid = 0;
+
+    for (int i = 0; i < 4; ++i) {
+        SDL_SetWindowSize(c.win, 760 - i * 40, 520 - i * 20);
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {}
+
+        VkSwapchainKHR next_sc = VK_NULL_HANDLE;
+        VkResult r = create_sc(c, VK_PRESENT_MODE_IMMEDIATE_KHR,
+                               VK_FORMAT_B8G8R8A8_UNORM, 0,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                               sc, &next_sc, &imgs,
+                               VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, 2);
+        CHECK(r == VK_SUCCESS, "two_image_immediate create_sc failed");
+        if (sc) {
+            vkDeviceWaitIdle(c.dev);
+            vkDestroySwapchainKHR(c.dev, sc, nullptr);
+        }
+        sc = next_sc;
+        if (strict_two) {
+            CHECK(imgs.size() == 2, "KosmicKrisp must honor 2-image IMMEDIATE swapchain");
+        } else {
+            CHECK(imgs.size() >= 2, "two_image_immediate returned <2 images");
+        }
+        const bool last = (i == 3);
+        const int frames = last ? 25 : 10;
+        const bool use_pid = last && (c.has_present_id2 || c.has_present_id);
+        const bool use_pfence = last && c.has_swap_maint1;
+        if (!pump_frames(c, sc, imgs, frames, use_pid, use_pfence, pid)) {
+            vkDestroySwapchainKHR(c.dev, sc, nullptr);
+            return false;
+        }
+    }
+
+    vkDeviceWaitIdle(c.dev);
+    vkDestroySwapchainKHR(c.dev, sc, nullptr);
+    std::printf("[PASS] two_image_immediate: 4 resizes / 55 IMMEDIATE frames (images=%zu)\n",
+                imgs.size());
+    return true;
+}
+
 static bool test_repeated_teardown() {
     for (int iter = 0; iter < 6; ++iter) {
         VkCtx c;
@@ -683,7 +748,8 @@ int main() {
               test_rapid_resize_storm(c) &&
               test_mode_switch_and_failed_create(c) &&
               test_timeouts_srgb_and_wait(c) &&
-              test_ten_bit_format(c);
+              test_ten_bit_format(c) &&
+              test_two_image_immediate(c);
     destroy_ctx(c);
     if (ok) ok = test_repeated_teardown();
     SDL_Quit();

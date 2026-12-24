@@ -1,4 +1,4 @@
-From d35affacdcb5a5c0b4964d8b87d4c53b56c9ea2f Mon Sep 17 00:00:00 2001
+From b6c746cb41cb5383cc506cb45e3dad99c15e9b32 Mon Sep 17 00:00:00 2001
 From: Aleksandr Oreshkin <alex@oreshkin.org>
 Date: Tue, 22 Dec 2026 15:42:34 -0800
 Subject: [PATCH] wsi/metal: add opt-in decoupled async presenter for IMMEDIATE
@@ -14,6 +14,9 @@ Key properties:
   (reducing Core Animation queue depth by one vblank) while exposing up to 8
   swapchain images via VK_KHR_surface_maintenance1 bounded by the device
   working-set budget (rejecting stock fallback requests exceeding 3 images).
+- Honors minImageCount = 2 on decoupled IMMEDIATE swapchains (clamping to
+  [2, 8]) so engines that hardcode 2-image swapchains and verify the exact
+  count returned by vkGetSwapchainImagesKHR do not fail at startup.
 - Strictly ordered VK_KHR_present_wait / present_wait2 completion across
   superseded frames and swapchain retirement without treating dropped
   presentedTime == 0.0 as an error.
@@ -74,7 +77,7 @@ index 403da70..67fc345 100644
  
  if with_platform_display
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index ffad837..6f28d0e 100644
+index ffad837..6a9d674 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
 @@ -10,11 +10,13 @@
@@ -592,7 +595,7 @@ index ffad837..6f28d0e 100644
 +      return VK_ERROR_INITIALIZATION_FAILED;
 +
 +   const uint32_t num_images = decoupled ?
-+      CLAMP(pCreateInfo->minImageCount, 3u, WSI_METAL_MAX_IMAGES) : pCreateInfo->minImageCount;
++      CLAMP(pCreateInfo->minImageCount, 2u, WSI_METAL_MAX_IMAGES) : pCreateInfo->minImageCount;
 +
 +   VK_FROM_HANDLE(wsi_metal_swapchain, old_chain, pCreateInfo->oldSwapchain);
 +   const bool defer_layer = decoupled || (old_chain && old_chain->presenter);
