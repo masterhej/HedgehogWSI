@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HedgehogWSI VERSION 0.6.1 LANGUAGES C CXX)
+project(HedgehogWSI VERSION 0.6.2 LANGUAGES C CXX)
 
 if(APPLE)
     enable_language(OBJC OBJCXX)
